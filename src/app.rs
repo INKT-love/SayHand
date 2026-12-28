@@ -95,8 +95,10 @@ impl App {
             "listening": face.mic,
             "offline": face.lost,
             "interrupted": face.interrupted,
+            "routing": face.routing,
             "suspended": face.suspended,
             "resume_name": face.resume_name,
+            "saved_tasks": face.saved_tasks,
         })
     }
 
@@ -114,6 +116,10 @@ impl App {
 
     pub fn resume_task(&self) {
         self.send(Ev::ResumeTask);
+    }
+
+    pub fn clear_tasks(&self) {
+        self.send(Ev::ClearTasks);
     }
 
     /// The user sends the ball away. Nobody is listened to by something they cannot see, so that comes to an end first.

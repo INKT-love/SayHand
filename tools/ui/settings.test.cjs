@@ -227,3 +227,33 @@ test("saved task status cannot inject HTML or erase a draft API key", () => {
   assert.equal(ui.dom.window.injected, undefined);
   ui.close();
 });
+
+test("task list shows actual saved titles and clearing requires confirmation", () => {
+  const state = fixture();
+  state.status = { running: true, interrupted: true, suspended: 2, resume_name: "原任务", saved_tasks: ["打开QQ", "整理文件"] };
+  const ui = mount(state);
+  assert.equal(ui.find("task-controls").hidden, false);
+  assert.match(ui.find("task-count").textContent, /2/);
+  assert.equal(ui.find("task-list").children.length, 2);
+  ui.click("clear-tasks");
+  assert.equal(ui.messages.some((m) => m.do === "clear-tasks"), false);
+  ui.click("no");
+  assert.equal(ui.messages.some((m) => m.do === "clear-tasks"), false);
+  ui.click("clear-tasks");
+  ui.send("status", { status: state.status });
+  ui.click("yes");
+  assert.ok(ui.messages.some((m) => m.do === "clear-tasks" && m.confirmed === true));
+  ui.close();
+});
+
+test("live task titles are rendered as text and disappear when the queue is cleared", () => {
+  const ui = mount();
+  ui.send("status", { status: { running: true, interrupted: true, suspended: 1, saved_tasks: ["<img src=x onerror='window.injected=true'>"], resume_name: "任务" } });
+  assert.equal(ui.find("task-list").children.length, 1);
+  assert.equal(ui.find("task-list").querySelector("img"), null);
+  assert.equal(ui.dom.window.injected, undefined);
+  ui.send("status", { status: { running: true, interrupted: false, suspended: 0, saved_tasks: [], resume_name: null } });
+  assert.equal(ui.find("task-controls").hidden, true);
+  assert.equal(ui.find("task-list").children.length, 0);
+  ui.close();
+});

@@ -118,10 +118,21 @@ fn utterance(r: &mut Rig, words: &str) {
         r.a.on_listen(ListenEv::Words { text: words.into(), began: now, ended: now, more: false });
     }
     r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    settle_voice(r, crate::voice_intent::Intent::Temporary);
     r.a.on_tick();
 }
 
+fn settle_voice(r: &mut Rig, intent: crate::voice_intent::Intent) {
+    let now = Instant::now() + Duration::from_secs(1);
+    r.a.poll_interruptions_at(now);
+    if let Some(id) = r.a.pending_voice_route() {
+        r.a.on(Ev::VoiceRouted(RoutedVoice { id, task: r.a.task.id, decision: Ok(crate::voice_intent::Decision { intent, confidence: 0.99 }) }));
+        r.a.poll_interruptions_at(now);
+    }
+}
+
 fn new_frame(r: &mut Rig) {
+    settle_voice(r, crate::voice_intent::Intent::Temporary);
     r.a.store.push(flat(1920, 1080, 201));
     r.a.on_tick();
 }
@@ -193,6 +204,7 @@ async fn switching_waits_for_the_executors_partial_result_and_uses_a_fresh_scree
     assert_eq!(r.a.suspended_tasks(), 0, "wait for cancellation acknowledgement before moving progress");
     assert_eq!(r.a.task.heard, "输入这段文字");
     r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 3 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    settle_voice(&mut r, crate::voice_intent::Intent::Temporary);
     r.a.on_tick();
     assert_eq!(r.a.suspended_tasks(), 1);
     assert!(r.a.flights.is_empty(), "the previous screenshot must not be reused");
@@ -356,4 +368,104 @@ async fn the_listener_announces_speech_before_asr_even_after_an_empty_result() {
     }
     drop(sound);
     listen.await.unwrap();
+}
+
+#[tokio::test]
+async fn details_and_background_speech_do_not_accumulate_saved_tasks() {
+    let mut r = handsfree("queue-details");
+    r.hear("整理文件", 1.0, 1.0);
+    for n in 0..20 {
+        onset(&mut r);
+        let now = Instant::now();
+        r.a.on_listen(ListenEv::Words { text: format!("补充第{n}个细节"), began: now, ended: now, more: false });
+        r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+        settle_voice(&mut r, crate::voice_intent::Intent::Update);
+        new_frame(&mut r);
+        assert_eq!(r.a.suspended_tasks(), 0);
+    }
+    let heard = r.a.task.heard.clone();
+    for n in 0..12 {
+        onset(&mut r);
+        let now = Instant::now();
+        r.a.on_listen(ListenEv::Words { text: format!("视频里的背景解说第{n}段"), began: now, ended: now, more: false });
+        r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+        settle_voice(&mut r, crate::voice_intent::Intent::Ignore);
+        new_frame(&mut r);
+        assert_eq!(r.a.suspended_tasks(), 0);
+        assert_eq!(r.a.task.heard, heard);
+    }
+}
+
+#[tokio::test]
+async fn brief_pauses_merge_and_duplicate_recognition_does_not_route_again() {
+    let mut r = handsfree("queue-merge");
+    r.hear("整理文件", 1.0, 1.0);
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "先打开".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    r.a.on_tick();
+    assert!(r.a.pending_voice_route().is_none(), "wait through a brief pause before routing");
+    onset(&mut r);
+    r.a.on_listen(ListenEv::Words { text: "QQ".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    settle_voice(&mut r, crate::voice_intent::Intent::Temporary);
+    new_frame(&mut r);
+    assert_eq!(r.a.task.heard, "先打开QQ");
+    assert_eq!(r.a.suspended_tasks(), 1);
+    command(&mut r, "先打开 QQ。");
+    assert_eq!(r.a.suspended_tasks(), 1);
+    assert!(r.a.pending_voice_route().is_none(), "same command must not become another temporary task");
+}
+
+#[tokio::test]
+async fn uncertain_or_failed_classification_cannot_create_or_execute_a_task() {
+    let mut r = handsfree("queue-uncertain");
+    r.hear("整理文件", 1.0, 1.0);
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "含混的新一句话".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    let id = r.a.pending_voice_route().unwrap();
+    r.a.on(Ev::VoiceRouted(RoutedVoice { id, task: r.a.task.id, decision: Ok(crate::voice_intent::Decision { intent: crate::voice_intent::Intent::Temporary, confidence: 0.6 }) }));
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    assert!(r.a.speech_held() && r.a.suspended_tasks() == 0 && r.a.flights.is_empty());
+    assert_eq!(r.a.task.heard, "整理文件");
+}
+
+#[tokio::test]
+async fn clear_all_discards_pending_routing_without_replaying_any_saved_task() {
+    let mut r = handsfree("queue-clear");
+    r.hear("整理文件", 1.0, 1.0);
+    command(&mut r, "打开QQ");
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "另一个请求".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    let (id, task) = (r.a.pending_voice_route().unwrap(), r.a.task.id);
+    r.a.on(Ev::ClearTasks);
+    r.a.on(Ev::VoiceRouted(RoutedVoice { id, task, decision: Ok(crate::voice_intent::Decision { intent: crate::voice_intent::Intent::Temporary, confidence: 1.0 }) }));
+    r.a.on_tick();
+    assert_eq!(r.a.suspended_tasks(), 0);
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && !r.a.speech_held());
+    assert!(r.a.session.is_none());
+    assert!(r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn a_detail_changing_a_pending_confirmation_invalidates_it_without_saving_a_task() {
+    let mut r = handsfree("queue-confirm-detail");
+    r.hear("发送消息给小王", 1.0, 1.0);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送消息给小王".into() });
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "发给小明".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    settle_voice(&mut r, crate::voice_intent::Intent::Update);
+    new_frame(&mut r);
+    assert_eq!(r.a.suspended_tasks(), 0);
+    assert!(r.a.confirm.is_none() && r.log().contains("not authorized"));
 }

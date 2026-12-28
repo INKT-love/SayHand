@@ -70,9 +70,11 @@ pub struct Face {
     pub paused: bool,
     /// Speech has fenced off execution while its words are being recognized.
     pub interrupted: bool,
+    pub routing: bool,
     /// Unfinished tasks held in memory, newest first when resumed.
     pub suspended: usize,
     pub resume_name: Option<String>,
+    pub saved_tasks: Vec<String>,
     /// What the user has to confirm.
     pub question: Option<String>,
     /// The connection is gone, and it waits before it tries again.

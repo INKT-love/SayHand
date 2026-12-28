@@ -41,6 +41,7 @@ mod open_mic;
 pub use open_mic::Meant;
 #[path = "interruptions.rs"]
 mod interruptions;
+pub use interruptions::RoutedVoice;
 
 /// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
 /// the second so much later.
@@ -158,6 +159,8 @@ pub enum Ev {
     Executed(Outcome),
     Guard(GuardEv),
     ResumeTask,
+    ClearTasks,
+    VoiceRouted(RoutedVoice),
     ScreenWaited(u64),
     Audio(AudioEv),
     /// What marks point at has moved, or is gone.
@@ -1113,6 +1116,8 @@ impl Agent {
             Ev::Executed(o) => self.on_executed(o),
             Ev::Guard(g) => self.on_guard(g),
             Ev::ResumeTask => self.request_task_resume(),
+            Ev::ClearTasks => self.clear_voice_tasks(),
+            Ev::VoiceRouted(routed) => self.on_voice_routed(routed),
             Ev::ScreenWaited(task) => {
                 if task == self.task.id && self.flights.is_empty() && self.acting.is_none() {
                     self.screen_ready();
@@ -1138,7 +1143,7 @@ impl Agent {
             return None;
         }
         if self.speech_held() {
-            return Some(self.at_the_top(if self.coming { "已暂停，听你说" } else { "已暂停，识别新指令" }, true, false));
+            return Some(self.at_the_top(if self.coming { "已暂停，听你说" } else if self.voice_routing() { "已暂停，判断新指令" } else { "已暂停，识别新指令" }, true, false));
         }
         let t = &self.task;
         let at_work = (!t.resting || t.waiting.is_some() || t.step) && !self.halted && (self.paused.is_none() || self.pause().is_some());
@@ -1215,8 +1220,10 @@ impl Agent {
             typed_only: matches!(self.hearing, Hearing::Held(None)),
             paused: self.paused.is_some(),
             interrupted: self.speech_held(),
+            routing: self.voice_routing(),
             suspended: self.suspended_tasks(),
             resume_name: self.resume_task_name(),
+            saved_tasks: self.saved_task_titles(),
             question: self.confirm.as_ref().map(|c| c.what.clone()),
             lost: self.reopen.is_some(),
             named: self.name.is_some(),

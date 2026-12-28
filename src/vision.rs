@@ -502,6 +502,52 @@ impl Vision {
         p.told(error)
     }
 
+    /// A semantic decision only: never supplies desktop tools or retries an uncertain request.
+    pub async fn voice_intent(&self, context: Value, hold: Hold) -> Result<crate::voice_intent::Decision, String> {
+        let request = async {
+            let m = &self.provider;
+            let mut body = json!({"model":m.model,"stream":true,"reasoning":{"effort":m.effort},
+                "max_output_tokens":m.max_output_tokens.unwrap_or(2048).min(2048),
+                "instructions":crate::voice_intent::INSTRUCTIONS,"input":context.to_string(),
+                "tool_choice":"required","tools":[crate::voice_intent::tool()]});
+            if m.api == Api::OpenAi {
+                body["store"] = json!(false);
+                body["parallel_tool_calls"] = json!(false);
+                if !m.tier.is_empty() { body["service_tier"] = json!(m.tier); }
+            }
+            if let Some(p) = self.auth.plan() { p.fit(&mut body)?; }
+            let mut pieces = Pieces::Http(self.send(body).await?.events());
+            let (mut decision, mut calls) = (None, 0);
+            while let Some(event) = pieces.next().await? {
+                match event["type"].as_str().unwrap_or("") {
+                    "response.function_call_arguments.done" => {
+                        calls += 1;
+                        if event["name"].as_str().is_none_or(|n| n == "route_voice") {
+                            decision = event["arguments"].as_str().and_then(crate::voice_intent::Decision::parse);
+                        }
+                    }
+                    "response.completed" => {
+                        let response = &event["response"];
+                        let plan = self.auth.plan().is_some();
+                        let tier = response["service_tier"].as_str().unwrap_or(&m.tier);
+                        let worth = token_cost(&m.model, &m.price, tier, &response["usage"]);
+                        let mut info = json!({"model":m.model,"voice_intent":true,"usage":response["usage"]});
+                        if plan { info["worth"] = json!(worth); }
+                        hold.settle(if plan { 0.0 } else { worth }, info);
+                        anyhow::ensure!(calls == 1, "Expected one voice routing decision");
+                        return decision.context("Invalid voice routing decision");
+                    }
+                    "error" | "response.failed" | "response.incomplete" => bail!("Voice routing did not complete"),
+                    _ => {}
+                }
+            }
+            bail!("Voice routing ended without a result")
+        };
+        tokio::time::timeout(Duration::from_secs(20), request).await
+            .map_err(|_| "语音意图判断超时；保持暂停，可重说或继续".to_string())?
+            .map_err(|e| self.auth.redact(&format!("{e:#}")))
+    }
+
     /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
     pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
         let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
@@ -859,6 +905,48 @@ mod tests {
     }
 
     const LABEL: &str = r#"{"id":"t1","x":700,"y":80,"with":"c1","size":"auto","color":"auto","plate":"auto","stay":"keep","text":"点这里"}"#;
+
+    #[tokio::test]
+    async fn voice_routing_uses_only_the_selected_model_and_never_retries_an_invalid_result() {
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let captured = seen.clone();
+        let url = crate::chatgpt::tests::server(move |request| {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            captured.lock().unwrap().push(body.clone());
+            let context: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+            if context["heard"] == "failure" { return (500, "unavailable".into()); }
+            let confidence = if context["heard"] == "invalid" { 2.0 } else { 0.99 };
+            let args = json!({"intent":"update","confidence":confidence}).to_string();
+            let events = [
+                json!({"type":"response.function_call_arguments.done","name":"route_voice","arguments":args}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":2}}}),
+            ];
+            (200, events.into_iter().map(|e| format!("data: {e}\n\n")).collect())
+        }).await;
+        let dir = std::env::temp_dir().join(format!("sayhand-voice-route-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = Provider { url, websocket:false, effort:"low".into(), tier:"".into(), ..Provider::default() };
+        let ledger = crate::ledger::Ledger::open(&dir.join("costs.jsonl"),crate::config::Budget::default(),provider.price.clone()).unwrap();
+        let vision = Vision { http:client().unwrap(),auth:Auth::Key(crate::key::Key::fake("unit-test")),provider,quality:85,prompts:Arc::default(),case:Case::default(),line:None };
+        for (words, ok) in [("补充当前任务的细节",true),("invalid",false),("failure",false)] {
+            let hold = ledger.hold(&vision.provider.model,"",0).unwrap();
+            let result = vision.voice_intent(json!({"heard":words,"unfinished_task":true}),hold).await;
+            assert_eq!(result.is_ok(),ok);
+        }
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(),3,"a failed/invalid intent request is not automatically retried");
+        for request in requests.iter() {
+            assert_eq!(request["model"],vision.provider.model);
+            assert_eq!(request["reasoning"]["effort"],"low");
+            assert_eq!(request["tools"].as_array().unwrap().len(),1);
+            assert_eq!(request["tools"][0]["name"],"route_voice");
+            assert!(!request.to_string().contains("input_image"));
+        }
+        drop(requests);
+        assert_eq!(dir.parent(),Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn how_sure_a_yes_is() {

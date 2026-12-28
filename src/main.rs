@@ -50,6 +50,7 @@ mod type_box;
 mod ui;
 mod vision;
 mod voice;
+mod voice_intent;
 mod wincrypt;
 mod write_along;
 

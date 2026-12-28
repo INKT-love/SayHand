@@ -1,8 +1,10 @@
 //! Local speech fences execution before ASR returns. Unfinished tasks are held as progress,
 //! never as executable queues: every return replans from a fresh screenshot.
 use super::*;
+use crate::voice_intent::{self, Decision, Intent};
 
 const SAVED_TASKS: usize = 8;
+const VOICE_SETTLE: Duration = Duration::from_millis(650);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -10,12 +12,28 @@ pub(super) struct State {
     saved: Vec<Saved>,
     resume: bool,
     pub(super) floor: u64,
+    last_utterance: Option<(String, Instant)>,
 }
 
 struct Speech {
     words: Vec<String>,
     complete: bool,
     failed: bool,
+    settled: Option<Instant>,
+    route: Option<u64>,
+    decision: Option<Result<Decision, String>>,
+}
+
+impl Speech {
+    fn new() -> Self {
+        Self { words: vec![], complete: false, failed: false, settled: None, route: None, decision: None }
+    }
+}
+
+pub struct RoutedVoice {
+    pub id: u64,
+    pub task: u64,
+    pub decision: Result<Decision, String>,
 }
 
 struct Saved {
@@ -28,6 +46,10 @@ struct Saved {
 impl Agent {
     pub(super) fn speech_held(&self) -> bool {
         self.interruptions.speech.is_some() || self.interruptions.resume
+    }
+
+    pub(super) fn voice_routing(&self) -> bool {
+        self.interruptions.speech.as_ref().is_some_and(|s| s.route.is_some() && s.decision.is_none())
     }
 
     pub(super) fn suspended_tasks(&self) -> usize {
@@ -55,11 +77,14 @@ impl Agent {
             if s.failed {
                 s.words.clear();
                 s.failed = false;
+                s.route = None;
+                s.decision = None;
             }
             s.complete = false;
+            s.settled = None;
             return;
         }
-        self.interruptions.speech = Some(Speech { words: vec![], complete: false, failed: false });
+        self.interruptions.speech = Some(Speech::new());
         self.log.ev("speech_interrupt", json!({"task": self.task.id, "saved": self.suspended_tasks()}));
         self.next.set(None, false);
         self.interrupt();
@@ -68,7 +93,12 @@ impl Agent {
 
     pub(super) fn hold_voice_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool) -> bool {
         let Some(s) = self.interruptions.speech.as_mut() else { return false };
-        s.words.push(text.into());
+        if s.words.last().is_none_or(|last| voice_intent::normalized(last) != voice_intent::normalized(text)) {
+            s.words.push(text.into());
+            s.route = None;
+            s.decision = None;
+        }
+        s.settled = None;
         self.coming = more;
         self.last_voice = ended;
         self.log_line(text, began, ended);
@@ -81,6 +111,7 @@ impl Agent {
         if let Some(s) = self.interruptions.speech.as_mut() {
             s.complete = true;
             s.failed |= failed;
+            s.settled = Some(Instant::now());
             self.coming = false;
         }
     }
@@ -118,10 +149,14 @@ impl Agent {
     /// Do not leave a task until its in-progress input has reported its actual/partial outcome.
     /// Returns true while all ordinary model/executor scheduling must stay fenced off.
     pub(super) fn poll_interruptions(&mut self) -> bool {
+        self.poll_interruptions_at(Instant::now())
+    }
+
+    pub(super) fn poll_interruptions_at(&mut self, now: Instant) -> bool {
         if !self.cfg.handsfree() {
             return false;
         }
-        if self.speech_held() && self.reopen.is_some_and(|at| Instant::now() >= at) {
+        if self.speech_held() && self.reopen.is_some_and(|at| now >= at) {
             self.reopen = None;
             self.open_session();
         }
@@ -146,14 +181,26 @@ impl Agent {
                 }
                 return false;
             }
-            let Some(s) = self.interruptions.speech.as_ref() else { return false };
-            if !s.complete || s.failed {
+            let Some(s) = self.interruptions.speech.as_mut() else { return false };
+            if !s.complete || s.failed || s.settled.is_none_or(|at| now.saturating_duration_since(at) < VOICE_SETTLE) {
                 return true;
             }
-            let s = self.interruptions.speech.take().expect("checked above");
             let words = crate::transcriber::join(&s.words);
-            self.route_interruption(&words);
-            return self.speech_held();
+            if let Some(decision) = s.decision.take() {
+                self.interruptions.speech = None;
+                self.apply_voice_decision(&words, decision);
+                return self.speech_held();
+            }
+            if s.route.is_some() {
+                return true;
+            }
+            let speech = self.interruptions.speech.take().expect("checked above");
+            if self.route_local_interruption(&words) {
+                return self.speech_held();
+            }
+            self.interruptions.speech = Some(speech);
+            self.start_voice_routing(words);
+            return true;
         }
         let finished = self.task.finished.is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
         let free = self.acting.is_none() && self.marking.is_none() && self.flights.is_empty() && self.confirm.is_none();
@@ -163,15 +210,128 @@ impl Agent {
         false
     }
 
-    fn route_interruption(&mut self, words: &str) {
-        let clean: String = words.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-        if words.trim().is_empty() {
-            self.continue_interrupted_task(false);
+    pub(super) fn saved_task_titles(&self) -> Vec<String> {
+        self.interruptions.saved.iter().rev().map(|s| s.name.clone().or_else(|| s.task.called.clone()).unwrap_or_else(|| clip(s.task.heard.trim(), 40))).collect()
+    }
+
+    pub(super) fn clear_voice_tasks(&mut self) {
+        let count = self.suspended_tasks();
+        self.stop_task(HOTKEY_STOP);
+        for saved in std::mem::take(&mut self.interruptions.saved) {
+            self.remember(saved.task, true);
+        }
+        self.interruptions.last_utterance = None;
+        self.deaf_until = Instant::now() + DEAF;
+        self.close_session(HOTKEY);
+        self.log.ev("voice_tasks_cleared", json!({"saved":count}));
+        ui::front(ui::Front::Note(ui::t("任务已清空，聆听已暂停", "Tasks cleared; listening paused").into()));
+    }
+
+    fn start_voice_routing(&mut self, words: String) {
+        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0) else {
+            self.pause_uncertain_voice();
             return;
+        };
+        let id = self.next_id();
+        let task = self.task.id;
+        let context = json!({
+            "unfinished_task": self.task.engaged && self.task.finished.is_none(),
+            "current_request": clip(&self.task.heard, 1200),
+            "current_name": self.name,
+            "recent_progress": self.task.lines(true, |_, _| true).iter().rev().take(3).map(|l| clip(&l.text, 250)).collect::<Vec<_>>(),
+            "saved_tasks": self.saved_task_titles(),
+            "heard": words,
+        });
+        if let Some(s) = self.interruptions.speech.as_mut() {
+            s.route = Some(id);
+        }
+        self.log.ev("voice_routing", json!({"id":id,"task":task}));
+        let (vision, tx) = (self.vision.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let decision = vision.voice_intent(context, hold).await;
+            let _ = tx.send(Ev::VoiceRouted(RoutedVoice { id, task, decision }));
+        });
+    }
+
+    pub(super) fn on_voice_routed(&mut self, result: RoutedVoice) {
+        if result.task != self.task.id {
+            return;
+        }
+        let Some(speech) = self.interruptions.speech.as_mut().filter(|s| s.route == Some(result.id)) else { return };
+        speech.decision = Some(result.decision);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_voice_route(&self) -> Option<u64> {
+        self.interruptions.speech.as_ref().and_then(|s| s.route)
+    }
+
+    fn pause_uncertain_voice(&mut self) {
+        let mut speech = Speech::new();
+        speech.complete = true;
+        speech.failed = true;
+        self.interruptions.speech = Some(speech);
+        ui::front(ui::Front::Note(ui::t("没确定新的指令，保持暂停；可重说、继续或清空任务", "Instruction unclear; paused. Repeat, resume or clear tasks.").into()));
+    }
+
+    fn apply_voice_decision(&mut self, words: &str, result: Result<Decision, String>) {
+        let decision = result.ok().and_then(Decision::accepted);
+        self.log.ev("voice_routed", json!({"intent": decision.map(|i| format!("{i:?}"))}));
+        let Some(intent) = decision else {
+            self.pause_uncertain_voice();
+            return;
+        };
+        self.interruptions.last_utterance = Some((voice_intent::normalized(words), Instant::now()));
+        match intent {
+            Intent::Ignore => self.continue_interrupted_task(false),
+            Intent::Stop => self.stop_task(SAID_STOP),
+            Intent::Resume => {
+                if self.interruptions.saved.is_empty() {
+                    self.continue_interrupted_task(true);
+                } else {
+                    self.resume_saved_task(true);
+                }
+            }
+            Intent::Update => self.update_voice_task(words),
+            Intent::Temporary => {
+                let unfinished = self.task.engaged && self.task.finished.is_none();
+                if unfinished && self.interruptions.saved.len() >= SAVED_TASKS {
+                    self.pause_uncertain_voice();
+                    return;
+                }
+                if unfinished {
+                    let saved = self.save_current_task(true);
+                    self.interruptions.saved.push(saved);
+                    self.log.ev("task_suspended", json!({"saved":self.suspended_tasks()}));
+                }
+                self.update_voice_task(words);
+            }
+        }
+    }
+
+    fn update_voice_task(&mut self, words: &str) {
+        if self.confirm.is_some() && !phrases::is_confirm(words) && !phrases::is_refusal(words) {
+            self.invalidate_interrupted_confirmation();
+        }
+        if !self.task.engaged || self.task.finished.is_some() {
+            self.stop_task("new voice task");
+        }
+        self.reset_interrupted_context();
+        self.paused = None;
+        self.task.open = false;
+        let now = Instant::now();
+        self.on_words(words, now, now, false);
+    }
+
+    fn route_local_interruption(&mut self, words: &str) -> bool {
+        let clean = voice_intent::normalized(words);
+        if matches!(clean.as_str(), "清空所有任务" | "取消所有任务" | "全部取消" | "停止并清空任务" | "clearalltasks") {
+            self.clear_voice_tasks();
+            return true;
         }
         if phrases::is_stop(words) {
             self.stop_task(SAID_STOP);
-            return;
+            return true;
         }
         if matches!(
             clean.as_str(),
@@ -193,7 +353,7 @@ impl Agent {
             } else {
                 self.resume_saved_task(true);
             }
-            return;
+            return true;
         }
         if matches!(clean.as_str(), "继续" | "继续吧" | "接着做" | "继续当前任务" | "continue" | "resume" | "carryon") {
             if !self.task.engaged && !self.interruptions.saved.is_empty() {
@@ -201,7 +361,7 @@ impl Agent {
             } else {
                 self.continue_interrupted_task(true);
             }
-            return;
+            return true;
         }
         if matches!(clean.as_str(), "取消原来的任务" | "取消之前的任务" | "取消上一个任务" | "不用继续原来的任务" | "忘掉之前的任务" | "cancelprevioustask")
         {
@@ -210,39 +370,25 @@ impl Agent {
                 ui::front(ui::Front::Note(ui::t("已取消暂存任务", "Saved task cancelled").into()));
             }
             self.continue_interrupted_task(false);
-            return;
+            return true;
         }
-        let confirmation = self.confirm.is_some()
-            && (phrases::is_confirm(words) || matches!(clean.as_str(), "不要" | "不用" | "不确认" | "取消" | "算了" | "不发" | "不删" | "no" | "nope" | "cancel"));
+        if voice_intent::noise(words) || self.interruptions.last_utterance.as_ref().is_some_and(|(previous, at)| *previous == clean && at.elapsed() < Duration::from_secs(8)) {
+            self.log.ev("voice_ignored_locally", json!({"chars":words.chars().count()}));
+            self.continue_interrupted_task(false);
+            return true;
+        }
+        let confirmation =
+            self.confirm.is_some() && (phrases::is_confirm(words) || matches!(clean.as_str(), "不要" | "不用" | "不确认" | "算了" | "不发" | "不删" | "no" | "nope"));
         let english = words.trim().to_ascii_lowercase();
         let correction = phrases::turned_around(words, words.len())
             || clean.starts_with("改成")
             || clean.starts_with("改为")
             || ["actually ", "no, ", "i meant ", "change it to ", "instead "].iter().any(|prefix| english.starts_with(prefix));
         if confirmation || correction {
-            self.reset_interrupted_context();
-            self.paused = None;
-            self.task.open = false;
-            let now = Instant::now();
-            self.on_words(words, now, now, false);
-            return;
+            self.update_voice_task(words);
+            return true;
         }
-        let unfinished = self.task.engaged && self.task.finished.is_none();
-        if unfinished && self.interruptions.saved.len() >= SAVED_TASKS {
-            self.interruptions.speech = Some(Speech { words: vec![], complete: true, failed: true });
-            ui::front(ui::Front::Note(ui::t("已暂存 8 个任务，请先继续或取消一个任务", "Eight tasks are saved. Resume or cancel one first.").into()));
-            return;
-        }
-        if unfinished {
-            let saved = self.save_current_task(true);
-            self.interruptions.saved.push(saved);
-            self.log.ev("task_suspended", json!({"saved": self.suspended_tasks()}));
-        } else {
-            self.stop_task("new voice task");
-            self.reset_interrupted_context();
-        }
-        let now = Instant::now();
-        self.on_words(words, now, now, false);
+        false
     }
 
     /// Mark unapproved operations explicitly; a return never inherits an old confirmation.

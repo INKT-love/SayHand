@@ -200,8 +200,10 @@ Object.assign(WORDS.zh, {
   speechSection: "语音转写服务", speechMode: "语音方式", speechOff: "关闭语音，仅打字", speechKey: "按住快捷键说话", speechOpen: "免按键，停顿后执行",
   speechAddress: "转写 API 地址", speechModel: "转写模型名称", speechSecret: "转写 API Key", speechKeyHint: "与模型同一服务时可留空复用；独立服务需要自己的 Key。",
   speechHelp: "可接本机 SenseVoice 等兼容转写服务。原始声音发给这里，识别文字交给所选模型。",
-  handsfreeInfo: "免按键会持续使用麦克风。开口时先暂停操作，插入的任务完成后自动继续原任务；也可说“继续刚才的任务”。说“不对，改成…”可修改当前任务。点击状态岛“停止”暂停聆听；双按 Esc 停止任务。",
+  handsfreeInfo: "免按键持续使用麦克风，开口时先暂停。识别结果会交给当前模型判断：补充和修正更新当前任务，只有明确的独立请求才暂存原任务，完成后自动返回。短暂停顿会合并，重复识别和语气词会过滤。可说“继续刚才的任务”或“清空所有任务”。点击状态岛“停止”暂停聆听；双按 Esc 停止任务。",
   interruptedStatus: "已暂停，正在听新指令", savedTask: "暂存任务", resumeTask: "继续之前的任务", interruptedTask: "当前任务已暂停",
+  clearTasks: "停止并清空任务", clearTasksSure: "停止当前任务、清空暂存并暂停聆听？日志会保留。", clearTasksYes: "清空",
+  routingStatus: "已暂停，正在判断指令",
   open: "免按键", showStatus: "显示状态岛", statusRunning: "程序已启动", statusPaused: "已暂停", statusHidden: "状态岛已隐藏",
   statusStopped: "尚未运行", statusListening: "正在聆听", statusOffline: "连接中断，正在重连",
   speechLocal: "本机转写", speechCloud: "云端 Live", speechMissing: "请先配置转写服务", typeToBegin: "点击状态岛输入文字",
@@ -218,8 +220,10 @@ Object.assign(WORDS.en, {
   speechSection: "Speech transcription", speechMode: "Speech mode", speechOff: "Off; typing only", speechKey: "Hold the shortcut to talk", speechOpen: "Hands-free; act after a pause",
   speechAddress: "Transcription API URL", speechModel: "Transcription model", speechSecret: "Speech API key", speechKeyHint: "Leave blank to reuse a key for the same service; separate services need their own key.",
   speechHelp: "Use an OpenAI-compatible transcription service, including local SenseVoice. Audio goes here; recognized text goes to the selected model.",
-  handsfreeInfo: "Hands-free keeps the microphone open and pauses actions when speech starts. A temporary request returns to the saved task when done; say “resume previous task” to return earlier. Start a correction with “actually…” or “change it to…”. Stop on the island pauses listening; double Esc stops the task.",
+  handsfreeInfo: "Hands-free pauses actions when speech starts. The selected model distinguishes details/corrections from independent temporary requests; only the latter saves the current task and returns when done. Brief pauses are merged; duplicate recognition and fillers are filtered. Say “resume previous task” or “clear all tasks”. Stop on the island pauses listening; double Esc stops the task.",
   interruptedStatus: "Paused for your new instruction", savedTask: "Saved task", resumeTask: "Resume previous task", interruptedTask: "Current task paused",
+  clearTasks: "Stop and clear tasks", clearTasksSure: "Stop the current task, clear saved tasks and pause listening? Logs are kept.", clearTasksYes: "Clear",
+  routingStatus: "Paused; checking your instruction",
   open: "Hands-free", showStatus: "Show status island", statusRunning: "App running", statusPaused: "Paused", statusHidden: "Status island hidden",
   statusStopped: "Not running", statusListening: "Listening", statusOffline: "Connection lost; reconnecting",
   speechLocal: "Local transcription", speechCloud: "Cloud Live", speechMissing: "Configure transcription first", typeToBegin: "Click the status island to type",
@@ -377,6 +381,12 @@ const PAGES = {
       el("button", { class: "row", id: "resume-task", hidden: !state.status?.resume_name, onclick: () => tell("resume-task") },
         el("span", { id: "saved-task-label" }, w(state.status?.suspended ? "savedTask" : "interruptedTask")),
         el("span", { class: "note", id: "saved-task-name", title: state.status?.resume_name || "" }, state.status?.resume_name || ""), icon("more")),
+      el("div", { id: "task-controls", hidden: !(state.status?.suspended || state.status?.interrupted), style: "padding:10px 0;font-size:14px" },
+        el("details", {}, el("summary", { id: "task-count" }, w("savedTask") + " · " + (state.status?.suspended || 0)),
+          el("ul", { id: "task-list", style: "padding-left:20px;line-height:1.8;overflow-wrap:anywhere" }, (state.status?.saved_tasks || []).map((title) => el("li", {}, title)))),
+        el("div", { style: "display:flex;gap:12px;margin-top:10px;align-items:center" },
+          sure("clear-tasks", "clearTasksSure", "clearTasksYes", () => tell("clear-tasks", { confirmed: true }))
+            || text(w("clearTasks"), () => move({ sure: "clear-tasks" }), { id: "clear-tasks" }))),
       el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
     el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
     el("div", { class: "status-link" }, el("span", { id: "app-status", role: "status" }, statusText()), text(w("showStatus"), () => tell("show-status"), { id: "show-status" })),
@@ -720,7 +730,7 @@ function level(v) {
 
 function statusText() {
   const s = state?.status;
-  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.interrupted ? "interruptedStatus" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
+  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.interrupted ? s.routing ? "routingStatus" : "interruptedStatus" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
 }
 
 const SAYS = {
@@ -737,6 +747,12 @@ const SAYS = {
       const name = document.getElementById("saved-task-name");
       name.textContent = m.status.resume_name || "";
       name.title = name.textContent;
+    }
+    const controls = document.getElementById("task-controls");
+    if (controls) {
+      controls.hidden = !(m.status.suspended || m.status.interrupted);
+      document.getElementById("task-count").textContent = w("savedTask") + " · " + (m.status.suspended || 0);
+      document.getElementById("task-list").replaceChildren(...(m.status.saved_tasks || []).map((title) => el("li", {}, title)));
     }
   },
   // everything there is to show; sent at the start and after every change

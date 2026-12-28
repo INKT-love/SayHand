@@ -123,21 +123,22 @@ For file-based setup, set these in the active provider:
 
 Configure `[transcribe.openai]` with the service URL, model and key variable. Set `streaming_model = ""` for a local batch service. SayHand does not install or launch that service.
 
-This mode keeps the microphone open. Local voice detection pauses execution before transcription or a model response. After a pause and transcription, a new request runs as a temporary task; when it finishes, the client returns to the saved task. No separate model verdict about whom speech addresses is needed. Audio stays local only when the transcription endpoint is local; the execution model still receives text and screenshots.
+This mode keeps the microphone open. Local voice detection pauses execution before transcription or a model response. Brief pauses are merged, and duplicate recognition and fillers are filtered. The selected model then makes one text-only intent decision: details/corrections update the current task; only a highly confident independent request saves it as a temporary task and returns when done. Background narration, non-commands and fragments do not directly create tasks; uncertain/failed decisions stay paused. Intent routing uses the selected API's text-request allowance or billing. Audio stays local only when the transcription endpoint is local; the execution model still receives text and screenshots.
 
 | Intent | Say or use |
 |---|---|
-| Insert a temporary request | Speak a new request while execution is in progress |
+| Insert a temporary request | Make a clear independent request, such as “open QQ first, then return to sorting the files” |
 | Return earlier | “resume previous task”, or the Saved task row in Settings |
 | Continue the currently interrupted task | “continue” or “resume” |
 | Correct the current request | “actually…”, “change it to…”, or “不对，改成…” |
 | Discard the nearest saved task | “cancel previous task” |
 | Stop the current task and disable automatic returns | Say “stop” or press Esc twice; saved tasks remain available for explicit resume |
 | Stop and pause continuous listening | Click Stop on the status island |
+| Inspect or clear incorrectly saved tasks | Expand Saved tasks in Settings; confirm Stop and clear tasks, or say “clear all tasks” |
 
 Nested requests return in order, with up to eight saved tasks. Progress is held in the current process; exiting/restarting does not retain this list. A return uses a new screenshot and recorded outcomes rather than replaying the previous action queue. Completed, partially typed and uncertain steps are recorded. Pending confirmations do not carry permission into a resumed task.
 
-An empty recognition resumes the interrupted task; a transcription failure keeps it paused for a repeat or explicit resume. Interruptions cannot undo actions that already took effect. Voice detection depends on the microphone, noise and voice characteristics; it has no speaker identity check and does not reproduce every cloud Live speech feature.
+An empty recognition resumes the interrupted task; transcription or intent-routing failures keep it paused for a repeat or explicit resume. Uncertain intent requests are not automatically retried. Clear stops the current and saved tasks and pauses listening; logs are kept and saved tasks are not executed. Interruptions cannot undo actions that already took effect. Detection/routing depends on microphone, noise, transcription and model quality; it has no speaker identity check and does not reproduce every cloud Live speech feature.
 
 ## Parameters and validation
 
