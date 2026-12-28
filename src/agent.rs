@@ -160,6 +160,7 @@ pub enum Ev {
     Guard(GuardEv),
     ResumeTask,
     ClearTasks,
+    RetryVoice,
     VoiceRouted(RoutedVoice),
     ScreenWaited(u64),
     Audio(AudioEv),
@@ -1117,6 +1118,7 @@ impl Agent {
             Ev::Guard(g) => self.on_guard(g),
             Ev::ResumeTask => self.request_task_resume(),
             Ev::ClearTasks => self.clear_voice_tasks(),
+            Ev::RetryVoice => self.request_voice_retry(),
             Ev::VoiceRouted(routed) => self.on_voice_routed(routed),
             Ev::ScreenWaited(task) => {
                 if task == self.task.id && self.flights.is_empty() && self.acting.is_none() {
@@ -1141,6 +1143,9 @@ impl Agent {
     fn bar(&self) -> Option<Bar> {
         if !self.session.as_ref().is_some_and(|s| s.up) {
             return None;
+        }
+        if let Some(error) = self.voice_failure_label() {
+            return Some(self.at_the_top(&error, true, false));
         }
         if self.speech_held() {
             return Some(self.at_the_top(if self.coming { "已暂停，听你说" } else if self.voice_routing() { "已暂停，判断新指令" } else { "已暂停，识别新指令" }, true, false));
@@ -1221,6 +1226,9 @@ impl Agent {
             paused: self.paused.is_some(),
             interrupted: self.speech_held(),
             routing: self.voice_routing(),
+            voice_error: self.voice_failure(),
+            voice_retry_available: self.voice_retry_available(),
+            pending_task: self.task.engaged && self.task.finished.is_none() || self.suspended_tasks() > 0,
             suspended: self.suspended_tasks(),
             resume_name: self.resume_task_name(),
             saved_tasks: self.saved_task_titles(),

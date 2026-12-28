@@ -204,6 +204,7 @@ Object.assign(WORDS.zh, {
   interruptedStatus: "已暂停，正在听新指令", savedTask: "暂存任务", resumeTask: "继续之前的任务", interruptedTask: "当前任务已暂停",
   clearTasks: "停止并清空任务", clearTasksSure: "停止当前任务、清空暂存并暂停聆听？日志会保留。", clearTasksYes: "清空",
   routingStatus: "已暂停，正在判断指令",
+  voiceApiFailed: "语音判断 API 异常", retryVoice: "重试 API", retryVoiceHint: "会重新发送上一次语音判断请求。",
   open: "免按键", showStatus: "显示状态岛", statusRunning: "程序已启动", statusPaused: "已暂停", statusHidden: "状态岛已隐藏",
   statusStopped: "尚未运行", statusListening: "正在聆听", statusOffline: "连接中断，正在重连",
   speechLocal: "本机转写", speechCloud: "云端 Live", speechMissing: "请先配置转写服务", typeToBegin: "点击状态岛输入文字",
@@ -224,6 +225,7 @@ Object.assign(WORDS.en, {
   interruptedStatus: "Paused for your new instruction", savedTask: "Saved task", resumeTask: "Resume previous task", interruptedTask: "Current task paused",
   clearTasks: "Stop and clear tasks", clearTasksSure: "Stop the current task, clear saved tasks and pause listening? Logs are kept.", clearTasksYes: "Clear",
   routingStatus: "Paused; checking your instruction",
+  voiceApiFailed: "Voice routing API error", retryVoice: "Retry API", retryVoiceHint: "Sends the last voice routing request again.",
   open: "Hands-free", showStatus: "Show status island", statusRunning: "App running", statusPaused: "Paused", statusHidden: "Status island hidden",
   statusStopped: "Not running", statusListening: "Listening", statusOffline: "Connection lost; reconnecting",
   speechLocal: "Local transcription", speechCloud: "Cloud Live", speechMissing: "Configure transcription first", typeToBegin: "Click the status island to type",
@@ -378,6 +380,10 @@ const PAGES = {
       state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
       el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, state.use === "custom" ? w("thirdParty") + " · " + (state.custom?.name || "") : gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : state.acc.deepseek ? w("connected") : w("connect")), icon("more")),
       state.use === "custom" && el("button", { class: "row", id: "speech-settings", onclick: () => move({ page: "custom", from: "home", speechOpen: true }) }, el("span", {}, w("speechSection")), el("span", { class: "note" }, state.talk.typing_only ? w("off") : state.talk.local_speech ? w("speechLocal") : state.talk.cloud_live ? w("speechCloud") : w("saved")), icon("more")),
+      el("div", { id: "voice-api-error", hidden: !state.status?.voice_error, style: "padding:10px 0;font-size:14px" },
+        el("p", { id: "voice-api-message", role: "alert", class: "bad", style: "margin:0 0 8px;line-height:1.6" }, state.status?.voice_error || ""),
+        text(w("retryVoice"), () => tell("retry-voice", { confirmed: true }), { id: "retry-voice", disabled: !state.status?.voice_retry_available }),
+        el("p", { class: "api-hint" }, w("retryVoiceHint"))),
       el("button", { class: "row", id: "resume-task", hidden: !state.status?.resume_name, onclick: () => tell("resume-task") },
         el("span", { id: "saved-task-label" }, w(state.status?.suspended ? "savedTask" : "interruptedTask")),
         el("span", { class: "note", id: "saved-task-name", title: state.status?.resume_name || "" }, state.status?.resume_name || ""), icon("more")),
@@ -730,7 +736,7 @@ function level(v) {
 
 function statusText() {
   const s = state?.status;
-  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.interrupted ? s.routing ? "routingStatus" : "interruptedStatus" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
+  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.voice_error ? "voiceApiFailed" : s.interrupted ? s.routing ? "routingStatus" : "interruptedStatus" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
 }
 
 const SAYS = {
@@ -739,6 +745,12 @@ const SAYS = {
     state.status = m.status;
     const label = document.getElementById("app-status");
     if (label) label.textContent = statusText();
+    const apiError = document.getElementById("voice-api-error");
+    if (apiError) {
+      apiError.hidden = !m.status.voice_error;
+      document.getElementById("voice-api-message").textContent = m.status.voice_error || "";
+      document.getElementById("retry-voice").disabled = !m.status.voice_retry_available;
+    }
     const resume = document.getElementById("resume-task");
     if (resume) {
       resume.hidden = !m.status.resume_name;

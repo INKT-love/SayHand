@@ -508,7 +508,7 @@ impl Vision {
             let m = &self.provider;
             let mut body = json!({"model":m.model,"stream":true,"reasoning":{"effort":m.effort},
                 "max_output_tokens":m.max_output_tokens.unwrap_or(2048).min(2048),
-                "instructions":crate::voice_intent::INSTRUCTIONS,"input":context.to_string(),
+                "instructions":crate::voice_intent::INSTRUCTIONS,"input":[{"role":"user","content":[{"type":"input_text","text":context.to_string()}]}],
                 "tool_choice":"required","tools":[crate::voice_intent::tool()]});
             if m.api == Api::OpenAi {
                 body["store"] = json!(false);
@@ -914,7 +914,8 @@ mod tests {
             let (_, body) = request.split_once("\r\n\r\n").unwrap();
             let body: Value = serde_json::from_str(body).unwrap();
             captured.lock().unwrap().push(body.clone());
-            let context: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+            assert_eq!(body["input"][0]["role"], "user");
+            let context: Value = serde_json::from_str(body["input"][0]["content"][0]["text"].as_str().unwrap()).unwrap();
             if context["heard"] == "failure" { return (500, "unavailable".into()); }
             let confidence = if context["heard"] == "invalid" { 2.0 } else { 0.99 };
             let args = json!({"intent":"update","confidence":confidence}).to_string();

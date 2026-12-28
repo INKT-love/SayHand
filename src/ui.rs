@@ -71,6 +71,9 @@ pub struct Face {
     /// Speech has fenced off execution while its words are being recognized.
     pub interrupted: bool,
     pub routing: bool,
+    pub voice_error: Option<String>,
+    pub voice_retry_available: bool,
+    pub pending_task: bool,
     /// Unfinished tasks held in memory, newest first when resumed.
     pub suspended: usize,
     pub resume_name: Option<String>,

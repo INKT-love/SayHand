@@ -257,3 +257,28 @@ test("live task titles are rendered as text and disappear when the queue is clea
   assert.equal(ui.find("task-list").children.length, 0);
   ui.close();
 });
+
+test("API service errors show status and require an explicit retry action", () => {
+  const ui=mount();
+  const status={running:true,interrupted:true,voice_error:"gpt-6.1-sol API HTTP 503",voice_retry_available:true,suspended:0};
+  ui.send("status",{status});
+  assert.equal(ui.find("voice-api-error").hidden,false);
+  assert.match(ui.find("voice-api-message").textContent,/503/);
+  assert.match(ui.find("app-status").textContent,/API/);
+  assert.equal(ui.messages.some(m=>m.do==="retry-voice"),false);
+  ui.click("retry-voice");
+  assert.ok(ui.messages.some(m=>m.do==="retry-voice" && m.confirmed===true));
+  ui.send("status",{status:{...status,voice_error:null,voice_retry_available:false}});
+  assert.equal(ui.find("voice-api-error").hidden,true);
+  ui.close();
+});
+
+test("API error updates do not replace a partially edited provider form", () => {
+  const ui=mount();
+  ui.click("account");ui.input("api-model","edited-model");
+  const model=ui.find("api-model");
+  ui.send("status",{status:{running:true,interrupted:true,voice_error:"HTTP 503",voice_retry_available:true}});
+  assert.equal(ui.find("api-model"),model);
+  assert.equal(model.value,"edited-model");
+  ui.close();
+});

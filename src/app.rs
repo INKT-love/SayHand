@@ -96,6 +96,8 @@ impl App {
             "offline": face.lost,
             "interrupted": face.interrupted,
             "routing": face.routing,
+            "voice_error": face.voice_error,
+            "voice_retry_available": face.voice_retry_available,
             "suspended": face.suspended,
             "resume_name": face.resume_name,
             "saved_tasks": face.saved_tasks,
@@ -120,6 +122,10 @@ impl App {
 
     pub fn clear_tasks(&self) {
         self.send(Ev::ClearTasks);
+    }
+
+    pub fn retry_voice(&self) {
+        self.send(Ev::RetryVoice);
     }
 
     /// The user sends the ball away. Nobody is listened to by something they cannot see, so that comes to an end first.
@@ -148,6 +154,7 @@ impl App {
     /// A task is going on. Then the ball is there, whatever the user has chosen.
     pub fn busy(&self) -> bool {
         let f = self.face.lock().unwrap();
+        if f.voice_error.is_some() { return f.pending_task || f.question.is_some(); }
         f.question.is_some() || f.bar.as_ref().is_some_and(|b| b.stop)
     }
 

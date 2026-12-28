@@ -18,6 +18,10 @@ Settings shows running, paused, listening and connection status. **Show status i
 
 ## Supported formats
 
+Voice routing distinguishes low confidence from API failures. HTTP failures show the selected model and status (for example HTTP 503); connection, timeout and incomplete-response errors have separate messages and sanitized log fields. Ordinary speech does not automatically repeat a failed API request. After checking the model/API, click Retry API in Settings or explicitly say “retry”; this resubmits the last voice-routing request.
+
+Check the service's actual model IDs before switching models. Loading a configuration or reaching its model-list endpoint does not certify arbitrary model names. Confirm unlisted models with the provider; HTTP errors must not be presented as misunderstood speech.
+
 | endpoint | POST path relative to url | Default authentication |
 |---|---|---|
 | responses | responses | Authorization: Bearer |

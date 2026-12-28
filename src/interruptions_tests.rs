@@ -469,3 +469,56 @@ async fn a_detail_changing_a_pending_confirmation_invalidates_it_without_saving_
     assert_eq!(r.a.suspended_tasks(), 0);
     assert!(r.a.confirm.is_none() && r.log().contains("not authorized"));
 }
+
+#[tokio::test]
+async fn http_errors_are_not_low_confidence_and_more_speech_does_not_retry_them() {
+    let mut r = handsfree("api-http-pause");
+    r.hear("整理文件", 1.0, 1.0);
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "打开QQ".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    let id = r.a.pending_voice_route().unwrap();
+    r.a.on(Ev::VoiceRouted(RoutedVoice { id, task: r.a.task.id, decision: Err("HTTP 503 Service Unavailable: sk-unit-private".into()) }));
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    assert!(r.a.voice_failure().unwrap().contains("503"));
+    assert!(r.a.bar().unwrap().text.contains("503"));
+    assert!(r.a.voice_retry_available() && r.a.speech_held());
+    assert!(!r.a.voice_failure().unwrap().contains("sk-unit-private"));
+    for _ in 0..3 {
+        command(&mut r, "打开微信");
+    }
+    assert!(r.a.pending_voice_route().is_none(), "ordinary repeated speech must not retry an unavailable API");
+    assert_eq!(r.a.task.heard, "整理文件");
+    assert_eq!(r.a.suspended_tasks(), 0);
+    r.a.on(Ev::RetryVoice);
+    r.a.poll_interruptions_at(Instant::now() + Duration::from_secs(1));
+    let retry = r.a.pending_voice_route().expect("explicit retry may send one new request");
+    assert_ne!(id, retry);
+    r.a.on(Ev::VoiceRouted(RoutedVoice {
+        id: retry,
+        task: r.a.task.id,
+        decision: Ok(crate::voice_intent::Decision { intent: crate::voice_intent::Intent::Update, confidence: 0.99 }),
+    }));
+    r.a.poll_interruptions_at(Instant::now() + Duration::from_secs(1));
+    new_frame(&mut r);
+    assert!(r.a.voice_failure().is_none() && !r.a.voice_retry_available());
+    assert!(r.a.task.heard.contains("打开微信"));
+}
+
+#[tokio::test]
+async fn low_confidence_remains_distinct_from_a_service_failure() {
+    let mut r = handsfree("api-low-confidence");
+    r.hear("整理文件", 1.0, 1.0);
+    onset(&mut r);
+    let now = Instant::now();
+    r.a.on_listen(ListenEv::Words { text: "听不明确的话".into(), began: now, ended: now, more: false });
+    r.a.on_listen(ListenEv::SpeechFinished { failed: false });
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    let id = r.a.pending_voice_route().unwrap();
+    r.a.on(Ev::VoiceRouted(RoutedVoice { id, task: r.a.task.id, decision: Ok(crate::voice_intent::Decision { intent: crate::voice_intent::Intent::Temporary, confidence: 0.3 }) }));
+    r.a.poll_interruptions_at(now + Duration::from_secs(1));
+    assert!(r.a.speech_held() && r.a.voice_failure().is_none());
+    assert!(!r.a.voice_retry_available() && r.a.suspended_tasks() == 0);
+}

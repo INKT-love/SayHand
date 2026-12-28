@@ -455,6 +455,7 @@ impl Window {
             "show-status" => { self.app.show_status(); self.state(); }
             "resume-task" => self.app.resume_task(),
             "clear-tasks" if m["confirmed"] == true => self.app.clear_tasks(),
+            "retry-voice" if m["confirmed"] == true => self.app.retry_voice(),
             "login" => {
                 let (app, anybody, mics) = (self.app.clone(), self.anybody.clone(), self.mics.clone().unwrap_or_default());
                 self.login = Some(self.later(async move {

@@ -87,3 +87,66 @@ mod tests {
         assert_eq!(normalized("打开 QQ。"), normalized("打开qq"));
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    Http(u16),
+    Timeout,
+    InvalidReply,
+    Transport,
+}
+
+impl Failure {
+    pub fn from_error(error: &str) -> Self {
+        let lower = error.to_ascii_lowercase();
+        if let Some(at) = lower.find("http ") {
+            if let Some(code) = lower.get(at + 5..at + 8).and_then(|s| s.parse::<u16>().ok()).filter(|n| (400..600).contains(n)) {
+                return Self::Http(code);
+            }
+        }
+        if lower.contains("timeout") || lower.contains("timed out") || error.contains("超时") {
+            return Self::Timeout;
+        }
+        if lower.contains("routing") || lower.contains("decision") {
+            return Self::InvalidReply;
+        }
+        Self::Transport
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Http(_) => "http_error",
+            Self::Timeout => "timeout",
+            Self::InvalidReply => "invalid_reply",
+            Self::Transport => "transport",
+        }
+    }
+    pub fn status(self) -> Option<u16> {
+        if let Self::Http(code) = self { Some(code) } else { None }
+    }
+    pub fn message(self, model: &str) -> String {
+        use crate::ui::t;
+        match self {
+            Self::Http(code) => {
+                t(format!("{model} API 返回 HTTP {code}，请检查服务和模型后手动重试。"), format!("{model} API returned HTTP {code}. Check the service/model, then retry manually."))
+            }
+            Self::Timeout => t("语音判断 API 超时，结果不确定；请检查服务后手动重试。", "Voice API timed out; outcome unknown. Check the service, then retry manually.").into(),
+            Self::InvalidReply => t("API 未返回完整的语音判断；已暂停，请检查接口。", "The API did not return a complete voice decision. Paused; check the API.").into(),
+            Self::Transport => t("语音判断 API 连接失败；已暂停，请检查网络和服务。", "Could not connect to the voice routing API. Paused; check the connection/service.").into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn api_errors_keep_status_without_exposing_provider_response_text() {
+        let failure = Failure::from_error("HTTP 503 Service Unavailable: sk-unit-private-echo");
+        assert_eq!(failure, Failure::Http(503));
+        assert!(failure.message("gpt-6.1-sol").contains("503"));
+        assert!(!failure.message("gpt-6.1-sol").contains("sk-unit-private-echo"));
+        assert_eq!(Failure::from_error("语音意图判断超时"), Failure::Timeout);
+        assert_eq!(Failure::from_error("Invalid voice routing decision"), Failure::InvalidReply);
+        assert_eq!(Failure::from_error("error sending request"), Failure::Transport);
+    }
+}
