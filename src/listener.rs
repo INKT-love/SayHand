@@ -34,6 +34,10 @@ pub enum ListenEv {
     Words { text: String, began: Instant, ended: Instant, more: bool },
     /// Somebody speaks, or what they said is not written down yet.
     Coming(bool),
+    /// Local VAD found speech; no transcription or remote response is needed for this event.
+    SpeechStarted { began: Instant },
+    /// All pieces of the locally detected utterance have been delivered, including empty/failed ones.
+    SpeechFinished { failed: bool },
     /// `think`: what is asked takes finding out or planning before the first step.
     Decision { addressed: f64, actionable: f64, think: bool },
     /// The program Live thinks has to be opened now, and how probable it is that it has to be, and that the words are for us.

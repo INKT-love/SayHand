@@ -10,6 +10,9 @@ use crate::displays::View;
 use serde_json::Value;
 use std::sync::mpsc::{Receiver, channel};
 
+#[path = "interruptions_tests.rs"]
+mod interruptions_tests;
+
 struct Rig {
     a: Agent,
     jobs: Receiver<Job>,

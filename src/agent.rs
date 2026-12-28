@@ -39,6 +39,8 @@ use kept::{Kept, Wishes};
 #[path = "open_mic.rs"]
 mod open_mic;
 pub use open_mic::Meant;
+#[path = "interruptions.rs"]
+mod interruptions;
 
 /// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
 /// the second so much later.
@@ -155,6 +157,7 @@ pub enum Ev {
     Model(u64, (u32, u32), ModelEv),
     Executed(Outcome),
     Guard(GuardEv),
+    ResumeTask,
     ScreenWaited(u64),
     Audio(AudioEv),
     /// What marks point at has moved, or is gone.
@@ -883,6 +886,7 @@ pub struct Agent {
     warmed: Instant,
     /// What is kept about the user.
     kept: Kept,
+    interruptions: interruptions::State,
 }
 
 pub struct Parts {
@@ -1003,6 +1007,7 @@ impl Agent {
             chatter: None,
             warmed: now,
             kept: Kept::new(memory),
+            interruptions: Default::default(),
         }
     }
 
@@ -1107,6 +1112,7 @@ impl Agent {
             Ev::Model(id, size, e) => self.on_model(id, size, e),
             Ev::Executed(o) => self.on_executed(o),
             Ev::Guard(g) => self.on_guard(g),
+            Ev::ResumeTask => self.request_task_resume(),
             Ev::ScreenWaited(task) => {
                 if task == self.task.id && self.flights.is_empty() && self.acting.is_none() {
                     self.screen_ready();
@@ -1131,6 +1137,9 @@ impl Agent {
         if !self.session.as_ref().is_some_and(|s| s.up) {
             return None;
         }
+        if self.speech_held() {
+            return Some(self.at_the_top(if self.coming { "已暂停，听你说" } else { "已暂停，识别新指令" }, true, false));
+        }
         let t = &self.task;
         let at_work = (!t.resting || t.waiting.is_some() || t.step) && !self.halted && (self.paused.is_none() || self.pause().is_some());
         // as long as the name is there, everything that is said goes to the model
@@ -1147,7 +1156,8 @@ impl Agent {
             None if t.step => "等待用户操作",
             None => "执行中",
         };
-        Some(self.at_the_top(text, true, at_work && !t.step && self.paused.is_none()))
+        let text = if self.temporary_task() { format!("临时 · {text}") } else { text.to_string() };
+        Some(self.at_the_top(&text, true, at_work && !t.step && self.paused.is_none()))
     }
 
     /// The model has taken the task up.
@@ -1204,6 +1214,9 @@ impl Agent {
             mic: if live { up } else { self.recording() },
             typed_only: matches!(self.hearing, Hearing::Held(None)),
             paused: self.paused.is_some(),
+            interrupted: self.speech_held(),
+            suspended: self.suspended_tasks(),
+            resume_name: self.resume_task_name(),
             question: self.confirm.as_ref().map(|c| c.what.clone()),
             lost: self.reopen.is_some(),
             named: self.name.is_some(),
@@ -1420,6 +1433,7 @@ impl Agent {
     }
 
     fn close_session(&mut self, why: &str) {
+        self.stop_interruptions();
         self.quiet = false;
         if let Some(s) = self.session.take() {
             self.finish_session(s);
@@ -1459,6 +1473,8 @@ impl Agent {
             ListenEv::Heard { text, end_ms } => self.on_heard(&text, end_ms),
             ListenEv::Words { text, began, ended, more } => self.on_words(&text, began, ended, more),
             ListenEv::Coming(more) => self.on_coming(more),
+            ListenEv::SpeechStarted { began } => self.voice_started(began),
+            ListenEv::SpeechFinished { failed } => self.voice_finished(failed),
             ListenEv::Decision { addressed, actionable, think } => {
                 if !self.task.dealt_with() {
                     self.task.think = think;
@@ -1477,6 +1493,7 @@ impl Agent {
                 self.log.ev("live_said", json!({"text": self.log.private(&t)}));
             }
             ListenEv::Warn(e) => {
+                self.voice_failed();
                 let open = self.open_mic();
                 say!("{}{e}", if open { "！" } else { "Live 错误：" });
                 if let Some(x) = Trouble::of(&e, self.ears()).filter(|x| open || x.lasts()) {
@@ -1484,6 +1501,7 @@ impl Agent {
                 }
             }
             ListenEv::Down { error } => {
+                self.voice_finished(true);
                 self.session = None;
                 self.log.ev("ears_down", json!({"error": error}));
                 if let Some(e) = error {
@@ -1770,6 +1788,9 @@ impl Agent {
     }
 
     fn ask(&mut self, why: &'static str) {
+        if self.speech_held() {
+            return;
+        }
         let looks = after_marks(why);
         // while the user has the mouse, the model may still draw along with what they say
         let along = self.along(why);
@@ -2010,7 +2031,7 @@ impl Agent {
         if clearing {
             note("clearing", &[]);
         }
-        text
+        text + &self.interruption_notes(why)
     }
 
     /// What was said and done before this task.
@@ -2128,6 +2149,9 @@ impl Agent {
 
     /// The conversation goes on from this answer.
     fn adopt(&mut self, flight: u64, known: Known, at: Option<From>, calls: Vec<(String, String)>, tokens: u64) {
+        if flight < self.interruptions.floor {
+            return;
+        }
         let Some(at) = at.filter(|_| self.head.as_ref().is_none_or(|h| h.flight < flight)) else { return };
         if known.back {
             (self.task.back_for, self.task.back) = (0, vec![]);
@@ -2317,6 +2341,9 @@ impl Agent {
 
     /// Words only, no screenshot: much faster, and enough to know that an app has to be opened. `doubt`: Live names one, but is not sure.
     fn ask_quick(&mut self, doubt: bool) {
+        if self.speech_held() {
+            return;
+        }
         self.look_up_what_is_kept();
         let len = self.task.heard.len();
         let quick = || self.flights.values().filter(|f| f.quick);
@@ -2368,6 +2395,9 @@ impl Agent {
 
     /// The first answer that wants to do something wins; answers to older questions are dropped.
     fn claim(&mut self, id: u64) -> bool {
+        if self.speech_held() {
+            return false;
+        }
         if let Some(a) = &self.acting {
             return a.flight == id && a.running.is_none() && a.idle.is_none();
         }
@@ -3332,6 +3362,9 @@ impl Agent {
 
     /// End the current task. It is kept, for the user may want to go on with it.
     fn stop_task(&mut self, why: &str) {
+        if matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP) {
+            self.stop_interruptions();
+        }
         self.drop_work();
         (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
@@ -3598,6 +3631,10 @@ impl Agent {
         let now = Instant::now();
         self.show(now);
         self.work_in();
+        if self.poll_interruptions() {
+            self.show_bar();
+            return;
+        }
         if let Some(d) = self.store.latest().map(|f| f.display).filter(|&d| d != self.display) {
             self.on_display(d);
         }

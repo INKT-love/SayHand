@@ -68,6 +68,11 @@ pub struct Face {
     pub typed_only: bool,
     /// The user has taken mouse and keyboard, and the work rests.
     pub paused: bool,
+    /// Speech has fenced off execution while its words are being recognized.
+    pub interrupted: bool,
+    /// Unfinished tasks held in memory, newest first when resumed.
+    pub suspended: usize,
+    pub resume_name: Option<String>,
     /// What the user has to confirm.
     pub question: Option<String>,
     /// The connection is gone, and it waits before it tries again.

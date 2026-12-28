@@ -44,6 +44,8 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
     let (done, mut written) = mpsc::unbounded_channel();
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
+    let mut utterance = false;
+    let mut utterance_failed = false;
     // what the others know about it
     let (mut told, mut failing) = (false, false);
     // sound that turned out to be no words is no reason to wait for any
@@ -60,7 +62,12 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                 };
                 for cut in cuts {
                     match cut {
-                        Cut::Begun => (speaking, began) = (true, now - voice::LENGTH * voice::WORD as u32),
+                        Cut::Begun => {
+                            (speaking, began) = (true, now - voice::LENGTH * voice::WORD as u32);
+                            if !utterance { utterance_failed = false; }
+                            utterance = true;
+                            on(ListenEv::SpeechStarted { began });
+                        }
                         Cut::Try(sound, ago) => {
                             number += 1;
                             // after a hitch the sound of a while comes all at once
@@ -101,6 +108,7 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });
                 }
                 Some(Err(e)) => {
+                    utterance_failed = true;
                     // once is enough until it works again
                     if !std::mem::replace(&mut failing, true) {
                         on(ListenEv::Warn(crate::ui::t(format!("这句话没能转成文字：{e}"), format!("Could not write that down: {e}"))));
@@ -108,6 +116,10 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                 }
                 _ => trusted = false,
             }
+        }
+        if utterance && !speaking && pieces.is_empty() {
+            utterance = false;
+            on(ListenEv::SpeechFinished { failed: utterance_failed });
         }
         if !open && pieces.is_empty() {
             return;
@@ -185,6 +197,10 @@ impl Agent {
 
     /// Somebody speaks, or what they said is on its way; or that is over.
     pub(super) fn on_coming(&mut self, more: bool) {
+        if self.speech_held() {
+            self.coming = more;
+            return;
+        }
         let finishing = self.task.open;
         self.coming = more;
         self.task.open = more && !self.task.heard.is_empty();
@@ -210,6 +226,9 @@ impl Agent {
         self.coming = more;
         // whoever has stopped everything did not mean what they had said before that; what they say from then on counts
         if began + DEAF < self.deaf_until {
+            return;
+        }
+        if self.hold_voice_words(text, began, ended, more) {
             return;
         }
         let gap = began.saturating_duration_since(self.task.last_heard) > LINE_GAP;
@@ -240,7 +259,7 @@ impl Agent {
         self.judge(false);
     }
 
-    fn log_line(&mut self, text: &str, began: Instant, ended: Instant) {
+    pub(super) fn log_line(&mut self, text: &str, began: Instant, ended: Instant) {
         match self.lines.back_mut().filter(|l| !l.ours && began.saturating_duration_since(l.at) <= LINE_GAP) {
             Some(l) => {
                 l.at = ended;

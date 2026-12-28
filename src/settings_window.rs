@@ -453,6 +453,7 @@ impl Window {
                 });
             }
             "show-status" => { self.app.show_status(); self.state(); }
+            "resume-task" => self.app.resume_task(),
             "login" => {
                 let (app, anybody, mics) = (self.app.clone(), self.anybody.clone(), self.mics.clone().unwrap_or_default());
                 self.login = Some(self.later(async move {

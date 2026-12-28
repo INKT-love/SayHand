@@ -201,3 +201,29 @@ test("English account settings and speech labels are complete", () => {
   assert.doesNotMatch(ui.find("page").textContent, /\bundefined\b/);
   ui.close();
 });
+
+test("saved tasks and a resume action update in place as speech interrupts work", () => {
+  const ui = mount();
+  assert.equal(ui.find("resume-task").hidden, true);
+  ui.send("status", { status: { running: true, paused: false, hidden: false, interrupted: true, suspended: 2, resume_name: "整理文件" } });
+  assert.match(ui.find("app-status").textContent, /已暂停/);
+  assert.equal(ui.find("resume-task").hidden, false);
+  assert.equal(ui.find("saved-task-name").textContent, "整理文件");
+  ui.click("resume-task");
+  assert.ok(ui.messages.some((m) => m.do === "resume-task"));
+  ui.send("status", { status: { running: true, paused: false, hidden: false, interrupted: false, suspended: 0, resume_name: null } });
+  assert.equal(ui.find("resume-task").hidden, true);
+  ui.close();
+});
+
+test("saved task status cannot inject HTML or erase a draft API key", () => {
+  const ui = mount();
+  ui.click("account");
+  ui.input("api-key", "unit-test-draft");
+  const key = ui.find("api-key");
+  ui.send("status", { status: { running: true, interrupted: true, suspended: 1, resume_name: "<img src=x onerror='window.injected=true'>" } });
+  assert.equal(ui.find("api-key"), key);
+  assert.equal(key.value, "unit-test-draft");
+  assert.equal(ui.dom.window.injected, undefined);
+  ui.close();
+});

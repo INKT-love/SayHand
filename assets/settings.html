@@ -7,6 +7,7 @@
 <!-- The inside of the settings window. src/settings_window.rs puts the pictures in and shows it; nothing here is loaded from the network.
      The page keeps no settings: it draws what the program tells it (state) and sends back what was pressed (tell). -->
 <style>
+[hidden] { display: none !important; }
 :root{--bg:#fcfcfd;--ink:#22252d;--sub:#646771;--line:#e6e7ea;--soft:#f1f2f4;--btn:#2c303a;--bad:#b3261e;--out:cubic-bezier(.22,.9,.28,1);--spring:cubic-bezier(.3,1.35,.45,1)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;overflow:hidden;background:var(--bg)}
@@ -199,7 +200,8 @@ Object.assign(WORDS.zh, {
   speechSection: "语音转写服务", speechMode: "语音方式", speechOff: "关闭语音，仅打字", speechKey: "按住快捷键说话", speechOpen: "免按键，停顿后执行",
   speechAddress: "转写 API 地址", speechModel: "转写模型名称", speechSecret: "转写 API Key", speechKeyHint: "与模型同一服务时可留空复用；独立服务需要自己的 Key。",
   speechHelp: "可接本机 SenseVoice 等兼容转写服务。原始声音发给这里，识别文字交给所选模型。",
-  handsfreeInfo: "免按键会持续使用麦克风，把识别到的话当作指令。点击状态岛“停止”或连按两次 Esc 可暂停聆听。",
+  handsfreeInfo: "免按键会持续使用麦克风。开口时先暂停操作，插入的任务完成后自动继续原任务；也可说“继续刚才的任务”。说“不对，改成…”可修改当前任务。点击状态岛“停止”暂停聆听；双按 Esc 停止任务。",
+  interruptedStatus: "已暂停，正在听新指令", savedTask: "暂存任务", resumeTask: "继续之前的任务", interruptedTask: "当前任务已暂停",
   open: "免按键", showStatus: "显示状态岛", statusRunning: "程序已启动", statusPaused: "已暂停", statusHidden: "状态岛已隐藏",
   statusStopped: "尚未运行", statusListening: "正在聆听", statusOffline: "连接中断，正在重连",
   speechLocal: "本机转写", speechCloud: "云端 Live", speechMissing: "请先配置转写服务", typeToBegin: "点击状态岛输入文字",
@@ -216,7 +218,8 @@ Object.assign(WORDS.en, {
   speechSection: "Speech transcription", speechMode: "Speech mode", speechOff: "Off; typing only", speechKey: "Hold the shortcut to talk", speechOpen: "Hands-free; act after a pause",
   speechAddress: "Transcription API URL", speechModel: "Transcription model", speechSecret: "Speech API key", speechKeyHint: "Leave blank to reuse a key for the same service; separate services need their own key.",
   speechHelp: "Use an OpenAI-compatible transcription service, including local SenseVoice. Audio goes here; recognized text goes to the selected model.",
-  handsfreeInfo: "Hands-free keeps the microphone open and treats recognized speech as instructions. Click Stop on the status island or press Esc twice to pause listening.",
+  handsfreeInfo: "Hands-free keeps the microphone open and pauses actions when speech starts. A temporary request returns to the saved task when done; say “resume previous task” to return earlier. Start a correction with “actually…” or “change it to…”. Stop on the island pauses listening; double Esc stops the task.",
+  interruptedStatus: "Paused for your new instruction", savedTask: "Saved task", resumeTask: "Resume previous task", interruptedTask: "Current task paused",
   open: "Hands-free", showStatus: "Show status island", statusRunning: "App running", statusPaused: "Paused", statusHidden: "Status island hidden",
   statusStopped: "Not running", statusListening: "Listening", statusOffline: "Connection lost; reconnecting",
   speechLocal: "Local transcription", speechCloud: "Cloud Live", speechMissing: "Configure transcription first", typeToBegin: "Click the status island to type",
@@ -371,6 +374,9 @@ const PAGES = {
       state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
       el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, state.use === "custom" ? w("thirdParty") + " · " + (state.custom?.name || "") : gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : state.acc.deepseek ? w("connected") : w("connect")), icon("more")),
       state.use === "custom" && el("button", { class: "row", id: "speech-settings", onclick: () => move({ page: "custom", from: "home", speechOpen: true }) }, el("span", {}, w("speechSection")), el("span", { class: "note" }, state.talk.typing_only ? w("off") : state.talk.local_speech ? w("speechLocal") : state.talk.cloud_live ? w("speechCloud") : w("saved")), icon("more")),
+      el("button", { class: "row", id: "resume-task", hidden: !state.status?.resume_name, onclick: () => tell("resume-task") },
+        el("span", { id: "saved-task-label" }, w(state.status?.suspended ? "savedTask" : "interruptedTask")),
+        el("span", { class: "note", id: "saved-task-name", title: state.status?.resume_name || "" }, state.status?.resume_name || ""), icon("more")),
       el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
     el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
     el("div", { class: "status-link" }, el("span", { id: "app-status", role: "status" }, statusText()), text(w("showStatus"), () => tell("show-status"), { id: "show-status" })),
@@ -714,7 +720,7 @@ function level(v) {
 
 function statusText() {
   const s = state?.status;
-  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
+  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.interrupted ? "interruptedStatus" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
 }
 
 const SAYS = {
@@ -723,6 +729,15 @@ const SAYS = {
     state.status = m.status;
     const label = document.getElementById("app-status");
     if (label) label.textContent = statusText();
+    const resume = document.getElementById("resume-task");
+    if (resume) {
+      resume.hidden = !m.status.resume_name;
+      resume.setAttribute("aria-label", w("resumeTask"));
+      document.getElementById("saved-task-label").textContent = w(m.status.suspended ? "savedTask" : "interruptedTask");
+      const name = document.getElementById("saved-task-name");
+      name.textContent = m.status.resume_name || "";
+      name.title = name.textContent;
+    }
   },
   // everything there is to show; sent at the start and after every change
   state(m) {
