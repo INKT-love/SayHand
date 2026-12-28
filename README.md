@@ -15,7 +15,7 @@
 - **不挑软件。** 只看截图、只发键鼠操作，不装浏览器插件，也不读取控件信息。
 - **平时没有窗口。** 只有屏幕顶部一个小球，做事时旁边显示任务名称和停止按钮。
 
-用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）和 DeepSeek，也可以接入其他兼容 Responses API 的服务。
+用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）和 DeepSeek，也可以接入第三方 Responses、Chat Completions、Anthropic Messages 和 Gemini generateContent 接口。配置方法见[第三方 API 接入](docs/third-party-api.zh-CN.md)。
 
 > [!WARNING]
 > 语言模型会实际操作你的电脑，可能看错、点错。屏幕截图和你说的话会发给你选择的模型服务商。请先阅读[安全](#安全)和[隐私](#隐私)。

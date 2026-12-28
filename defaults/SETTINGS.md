@@ -88,6 +88,12 @@ DeepSeek only:
 
 Choose any name and write `[provider.<name>]` with `api = "openai"` or `"deepseek"` for the protocol. What you leave out is taken from that protocol's defaults. `price = { input = , cached = , written = , output = }` is in USD per million tokens and only serves to estimate the cost. Then set `[model] provider` to that name. Its prompts are in `prompts\<name>\`.
 
+Third-party wire formats are selected separately with **endpoint**: responses (default), chat_completions, messages (Anthropic), or generate_content (Gemini). **api** still selects the prompt/default family. **url** accepts a base URL or a complete endpoint and preserves gateway/version prefixes and query parameters such as api-version. Complete known endpoint URLs infer the wire format unless endpoint is set.
+
+Third parties default to HTTP with local conversation history. **websocket = true** requires Responses WebSocket support. **max_output_tokens** optionally limits output; Messages defaults to 8192. **key_header** optionally selects a raw API key header, such as api-key for Azure; use HTTP with this option. Keys stay in the environment or .env. URLs containing credentials are rejected.
+
+Speech can use a separate service through [transcribe.openai] url/key_env/model. Set streaming_model to an empty string for services that only offer audio/transcriptions. Anthropic and Gemini do not inherit their text API keys into OpenAI speech. For complete examples, see docs/third-party-api.md in the source repository.
+
 ### [live]
 
 When it starts to act. "Just talk" means: only when `live` is not empty.

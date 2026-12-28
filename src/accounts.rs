@@ -222,7 +222,7 @@ impl Accounts {
         // the settings may name only a part of it
         let mic = mics.iter().find(|m| !mic.is_empty() && m.to_lowercase().contains(&mic.to_lowercase())).unwrap_or(mic);
         let mut rows = vec![gives("use", "model", if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" }, [["gpt", "GPT"], ["deepseek", "DeepSeek"]])];
-        if cfg.provider.api == Api::OpenAi {
+        if cfg.provider.api == Api::OpenAi && !cfg.provider.tier.is_empty() {
             rows.push(gives("speed", "speed", if [FAST, "priority"].contains(&cfg.provider.tier.as_str()) { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]));
         }
         rows.push(gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]));
@@ -352,7 +352,7 @@ fn client() -> Result<reqwest::Client> {
 
 /// Asks for the list of models, which costs nothing.
 async fn try_key(p: &Provider, key: &Key) -> Result<(), String> {
-    let r = async { client()?.get(p.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
+    let r = async { p.endpoint.authorize(client()?.get(p.at("models")), &key.bearer(), p.key_header.as_deref()).send().await.map_err(anyhow::Error::from) }.await;
     let r = r.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
     let status = r.status();
     judged(status, &r.text().await.unwrap_or_default())

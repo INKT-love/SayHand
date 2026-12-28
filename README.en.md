@@ -15,7 +15,7 @@ Operate a Windows PC by voice. You say what you want; a model looks at screensho
 - **It works with any program.** It only sees screenshots and only sends mouse and keyboard input. No browser extension, no accessibility API.
 - **No window in your way.** There is only a small ball at the top of the screen. While it works, the name of the task and a stop button appear beside it.
 
-Written in Rust. Works with OpenAI (an API key or a ChatGPT plan) and DeepSeek; other services with a compatible Responses API can be added.
+Written in Rust. Works with OpenAI (an API key or a ChatGPT plan), DeepSeek, and third-party Responses, Chat Completions, Anthropic Messages, and Gemini generateContent APIs. See [third-party API setup](docs/third-party-api.md).
 
 > [!WARNING]
 > A language model operates your PC for real. It can misread the screen and click the wrong thing. Screenshots and what you say are sent to the model provider you choose. Read [Safety](#safety) and [Privacy](#privacy) first.
