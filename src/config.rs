@@ -99,7 +99,7 @@ section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), custom_provider: String = String::new(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -109,6 +109,8 @@ pub const OPENAI: &str = "openai";
 /// What listens all the time when OpenAI does it.
 pub const GPT_LIVE: &str = "gpt-live-1.2";
 pub const DEEPSEEK: &str = "deepseek";
+/// Always-on transcription followed by the selected desktop model; no cloud Live session.
+pub const TRANSCRIBE: &str = "transcribe";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -362,6 +364,19 @@ impl Config {
         Self::parse(include_str!("../defaults/settings.toml"), None).and_then(|c| c.settle(None)).expect("the settings that come with the program")
     }
 
+    /// Validate edited settings before replacing the user's file.
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::parse(text, None)?.settle(None)
+    }
+
+    pub fn typing_only(&self) -> bool {
+        self.provider.live.is_empty() && self.provider.transcribe.trim().is_empty()
+    }
+
+    pub fn custom_providers(&self) -> Vec<Provider> {
+        self.providers.keys().filter(|name| Api::named(name).is_none()).filter_map(|name| self.named(name).ok()).collect()
+    }
+
     /// `provider`, `auth`: what the command line says, whatever is in the file.
     pub fn load(path: &Path, provider: Option<&str>, auth: Option<AuthMode>) -> Result<Self> {
         let text = read_text(path)?;
@@ -425,7 +440,7 @@ impl Config {
             endpoint,
             websocket: l.websocket.unwrap_or(official_openai),
             max_output_tokens: l.max_output_tokens,
-            key_header: l.key_header,
+            key_header: l.key_header.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             auth: l.auth.unwrap_or(base.auth),
             model: l.model.unwrap_or(base.model),
             effort: l.effort.unwrap_or(base.effort),
@@ -450,7 +465,11 @@ impl Config {
 
     /// The microphone is always open, and what is said is written down by the transcription service at every pause.
     pub fn hears_all(&self) -> bool {
-        self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
+        self.handsfree() || self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
+    }
+
+    pub fn handsfree(&self) -> bool {
+        self.provider.live.eq_ignore_ascii_case(TRANSCRIBE)
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed.
@@ -507,15 +526,16 @@ impl Config {
 
     /// What can be read, but cannot work.
     fn check(&self) -> Result<(), String> {
-        let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
+        let (b, live) = (&self.provider, self.duplex());
+        let transcriber = if self.typing_only() { None } else { Some(self.transcriber()?) };
         let section = format!("[provider.{}]", b.name);
-        if self.hears_all() && b.api != Api::DeepSeek {
+        if b.live.eq_ignore_ascii_case(DEEPSEEK) && b.api != Api::DeepSeek {
             return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 DeepSeek 的模型；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
         }
         if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
-        for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
+        for (place, url) in [(section.as_str(), Some(&b.url)), ("[live]", live.as_ref().map(|l| &l.url)), ("[transcribe]", transcriber.as_ref().map(|t| &t.url))].into_iter().filter_map(|(p, u)| u.map(|u| (p, u))) {
             crate::endpoint::validate_url(url).map_err(|e| format!("{place} {e}"))?;
         }
         if b.model.trim().is_empty() {
@@ -539,7 +559,7 @@ impl Config {
         if b.websocket && b.key_header.is_some() {
             return Err(format!("{section} key_header 需要 websocket = false"));
         }
-        for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", &transcriber.key_env)] {
+        for (place, key) in [(section.as_str(), Some(&b.key_env)), ("[live]", live.as_ref().map(|l| &l.key_env)), ("[transcribe]", transcriber.as_ref().map(|t| &t.key_env))].into_iter().filter_map(|(p, k)| k.map(|k| (p, k))) {
             if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
@@ -703,12 +723,38 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
     Ok(text)
 }
 
+/// Restore an optional field to its default while keeping the old line as a comment.
+pub fn without_line(own: &str, section: &str, key: &str) -> Result<String, String> {
+    let path: Vec<&str> = section.split('.').chain([key]).collect();
+    let mut lines: Vec<String> = own.lines().map(String::from).collect();
+    if let Some(e) = entries(own).iter().find(|e| e.on && e.path == path) {
+        lines[e.line] = format!("# {}", lines[e.line]);
+    }
+    let text = lines.join("\n") + "\n";
+    let table: Table = toml::from_str(&text).map_err(|_| "无法读取设置".to_string())?;
+    if path.iter().try_fold(Value::Table(table), |v, k| v.get(k).cloned()).is_some() {
+        return Err(format!("无法清除 [{section}] {key}，请在设置文件中手动修改"));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn read(text: &str) -> Result<Config, String> {
         Config::parse(text, None)?.settle(None)
+    }
+
+    #[test]
+    fn transcription_handsfree_is_independent_of_the_desktop_provider() {
+        let config = read("[model]\nprovider='gateway'\n[provider.gateway]\napi='openai'\nurl='https://example.test/v1'\nlive='transcribe'\n[transcribe.openai]\nurl='http://127.0.0.1:18768/v1'\nmodel='sensevoice-int8-zh-en'\nstreaming_model=''\n").unwrap();
+        assert!(config.handsfree() && config.hears_all() && !config.whole());
+        assert!(config.duplex().is_none(), "no Live URL or voice model is needed");
+        assert_eq!(config.transcriber().unwrap().model, "sensevoice-int8-zh-en");
+        assert!(read("[provider.openai]\nlive='transcribe'\ntranscribe=''").is_err());
+        assert!(read("[provider.openai]\nlive='deepseek'").is_err(), "the existing DeepSeek mode is still maker-specific");
+        assert!(read("[provider.openai]\ntranscribe=''").unwrap().typing_only());
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.

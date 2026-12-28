@@ -39,6 +39,7 @@ You need one of these accounts:
 | DeepSeek | Click "Get an API key", sign in on the page that opens and create a key. Copy it, come back, click "Paste", then "Connect" | nothing else |
 | ChatGPT plan (Plus, Pro) | Click "Continue with ChatGPT" and sign in in your browser | Speech is not part of the plan. Connect an OpenAI or DeepSeek API key as well, otherwise you can only type |
 | OpenAI API | as with DeepSeek | nothing else |
+| Custom API | Enter a format, URL, model and key on the Custom API page, then Save and use | Configure a compatible transcription service for hold-to-talk or hands-free; see [setup](docs/third-party-api.md) |
 
 API keys are charged by use, separately from a ChatGPT plan, and the account needs credit. DeepSeek is much cheaper and suits short, clear jobs such as opening programs, looking things up or changing a setting. For complex or precise work, use GPT.
 

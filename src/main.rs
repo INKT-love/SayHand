@@ -230,6 +230,9 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
 
 /// How the user's words get to the model. Only the keys that are needed are asked for.
 fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
+    if cfg.typing_only() {
+        return Ok(Hearing::Held(None));
+    }
     if let Some(live) = cfg.duplex() {
         let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [provider.{}] live 设为 \"\"", live.model, cfg.provider.name))?;
         return Ok(Hearing::Always { live, key, http: http.clone() });

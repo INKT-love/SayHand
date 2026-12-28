@@ -26,6 +26,15 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chat_completions",
+            Self::Messages => "messages",
+            Self::GenerateContent => "generate_content",
+        }
+    }
+
     pub fn authorize(self, request: RequestBuilder, auth: &HeaderValue, key_header: Option<&str>) -> RequestBuilder {
         let request = if let Some(header) = key_header.or(match self {
             Self::Messages => Some("x-api-key"),
@@ -209,6 +218,9 @@ fn image(part: &Value) -> Result<(&str, &str)> {
 
 pub fn request(endpoint: Endpoint, mut body: Value, max_tokens: Option<u32>) -> Result<Value> {
     if endpoint == Endpoint::Responses {
+        if body["reasoning"]["effort"] == "" {
+            body.as_object_mut().unwrap().remove("reasoning");
+        }
         if body.get("max_output_tokens").is_none()
             && let Some(n) = max_tokens
         {

@@ -2,7 +2,19 @@
 
 [中文](third-party-api.zh-CN.md)
 
-The desktop model must support **image input and tool calls**. Define a named provider in settings.toml and select it in [model]. Store its key in the environment or the adjacent .env file. key_env is the variable name, never the key.
+The desktop model must support **image input and tool calls**. Connect a custom API in Settings or define it in settings.toml. Never put keys in settings.toml or URLs.
+
+## Connect in Settings
+
+1. Choose **Custom API** on the first-run account page. Existing users can choose the Custom API model or open Account in Settings.
+2. Enter a profile name, format, API URL, model and key. Save multiple profiles and switch between them with Saved profiles. Responses, Chat Completions, Anthropic Messages and Gemini generateContent have explicit format choices.
+3. Advanced options include reasoning effort, output token limit and a custom authentication header. Service default omits the reasoning parameter; the model must support any explicit effort selected. Native Anthropic/Gemini thinking budgets are not mapped.
+4. Speech transcription offers typing only, hold-to-talk, and hands-free after a pause. Speech can use its own URL and key. The current transcription configuration is shared between custom profiles.
+5. Click **Save and use**. Keys are encrypted with Windows DPAPI in the current user's `.sayhand` folder. Leave a stored key blank to retain it; changing the service URL requires re-entry. File-based setup can still use environment variables or an adjacent `.env`; `key_env` names the variable.
+
+API and speech checks only read their model lists. Reachability does not certify inference or transcription, and saving does not submit a generation request.
+
+Settings shows running, paused, listening and connection status. **Show status island** restores the island at the top of the screen; connecting a custom account and completing onboarding also restores it.
 
 ## Supported formats
 
@@ -99,6 +111,19 @@ For an OpenAI-compatible audio service:
 A single language uses the standard language form field; multilingual hints and keywords use prompt. Without independent speech settings, Responses/Chat Completions services can reuse their address and key. Anthropic/Gemini use the separate OpenAI speech configuration instead of reusing their text API credentials.
 
 Third parties do not enable streaming transcription by default. If an existing settings file explicitly sets streaming_model, adjust it to the service's capabilities. Clicking the ball and typing lets you check the desktop model before configuring speech.
+
+## Hands-free with third-party APIs
+
+Hands-free detects speech and pauses locally, calls the configured transcription service, and sends the recognized text to the selected desktop model. It does not require OpenAI Realtime or switch to a cloud Live model. A compatible local service, such as a SenseVoice adapter, can keep raw audio on the PC.
+
+For file-based setup, set these in the active provider:
+
+    live = "transcribe"
+    transcribe = "openai"
+
+Configure `[transcribe.openai]` with the service URL, model and key variable. Set `streaming_model = ""` for a local batch service. SayHand does not install or launch that service.
+
+This mode keeps the microphone open and treats recognized utterances as commands after a pause, without a separate model verdict about whom the speech addresses. Stop or double Esc pauses continuous listening; resume from the status island. Existing confirmations still apply. Audio stays local only when the transcription endpoint is local; the execution model still receives text and screenshots.
 
 ## Parameters and validation
 

@@ -61,6 +61,8 @@ fn base_and_complete_endpoint_urls_keep_prefixes_and_queries() {
 
 #[test]
 fn multimodal_tools_use_each_endpoints_wire_format() {
+    let automatic = request(Endpoint::Responses, json!({"model": "auto-model", "reasoning": {"effort": ""}, "input": "hello"}), None).unwrap();
+    assert!(automatic.get("reasoning").is_none(), "service defaults must not send an invalid empty reasoning effort");
     let chat = request(Endpoint::ChatCompletions, question(), Some(2048)).unwrap();
     assert_eq!(chat["messages"][0], json!({"role": "system", "content": "Use the tools."}));
     assert_eq!(

@@ -37,7 +37,7 @@ pub const ONCE: &str = "once";
 /// Send one request. If the strict address does not take it and the usual one does, it is the usual one from now on.
 pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, body: Bytes) -> Result<Response> {
     // Keep the existing Responses path from decoding and encoding large screenshots again.
-    if to.endpoint == endpoint::Endpoint::Responses && to.max_output_tokens.is_none() {
+    if to.endpoint == endpoint::Endpoint::Responses && to.max_output_tokens.is_none() && !to.effort.is_empty() && !to.think.is_empty() {
         return Ok(Response::new(post_to(http, to.strict(), to, auth, body, false).await?, to.endpoint));
     }
     let body: Value = serde_json::from_slice(&body)?;

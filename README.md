@@ -39,6 +39,7 @@
 | DeepSeek | 点“获取 API Key”，在打开的网页里登录并创建一个 key，复制后回来点“粘贴”，再点“连接” | 不需要别的 |
 | ChatGPT 订阅（Plus、Pro） | 点“使用 ChatGPT 继续”，在浏览器里登录 | 订阅不包含语音，另外连接一个 OpenAI 或 DeepSeek 的 API key；否则只能打字 |
 | OpenAI API | 和 DeepSeek 一样 | 不需要别的 |
+| 第三方 API | 在“第三方 API”中填写协议、地址、模型和 Key，保存并使用 | 可单独配置兼容转写服务，支持按键和免按键；见[接入说明](docs/third-party-api.zh-CN.md) |
 
 API key 按用量收费，和 ChatGPT 订阅分开计算，账户里要有余额。DeepSeek 便宜得多，适合短而明确的事，例如打开程序、查资料、改设置。复杂或精细的工作建议用 GPT。
 
