@@ -8,7 +8,7 @@ use crate::vision::{Ask, Target as Pressed, Vision, Link, ModelEv, Place as From
 use crate::frame::{FULL, Frame, FrameStore, Rect, Settle};
 use crate::displays::{self, View};
 use crate::input_hook::{GuardEv, Touch};
-use crate::executor::{ANY_WINDOW, Basis, Job, Kind, NOT_SEEN, Next, OUT_OF_REACH, Outcome, TARGET_CHANGED};
+use crate::executor::{ANY_WINDOW, Basis, Job, Kind, NOT_CLEAR, NOT_SEEN, Next, OUT_OF_REACH, Outcome, TARGET_CHANGED};
 use crate::annotate::{self, Cmd, Effect, How, Ink, Look, P, Place, Seen, Shape, Stay};
 use crate::ledger::{Hold, Ledger};
 use crate::level_meter::{Hint, Monitor, db};
@@ -45,6 +45,8 @@ pub use open_mic::Meant;
 #[path = "forethought.rs"]
 mod forethought;
 use forethought::Weighed;
+#[path = "speech_flow.rs"]
+mod speech_flow;
 #[path = "live_decisions.rs"]
 mod live_decisions;
 #[path = "overtaken.rs"]
@@ -172,14 +174,12 @@ const BESIDE: &str = "not carried out: there is no such place on the picture";
 const UNREAD_SHOWN: usize = 300;
 /// An enlarged look has not found there what it wanted to press: something else would be pressed.
 const NOT_THERE: &str = "not carried out: enlarged, that place does not show";
-/// If it wants to press the same place all the same, it may. So near is the same.
+/// Only for reporting how far a verified correction moved.
 const SAME_PLACE: i32 = 12;
-/// Every press is to be checked, and this one does not say what is there. So often in a row it is sent back for that: whoever has left it
-/// out once goes on doing so, but learns it again when told.
+/// A precision press without a description cannot be verified.
 const UNNAMED: &str = "not carried out: just before it is pressed the place is looked at enlarged, and for that its \"target\" is needed";
-const UNNAMED_MOST: usize = 2;
-/// And after so many in a row nobody stands in its way any more.
-const NOT_THERE_MOST: usize = 2;
+/// A repeated refusal is not evidence of a match. Stop the loop and ask for help.
+const MISSED_LIMIT: usize = 4;
 /// The ways in which the user stops a task.
 const SAID_STOP: &str = "用户要求停止";
 const HOTKEY_STOP: &str = "连按两次 Esc";
@@ -213,6 +213,8 @@ pub enum Ev {
     /// Whether what was said into the open microphone is meant for us.
     Meant(Meant),
     Weighed(Weighed),
+    ResumeSaved,
+    ClearSaved,
     Typed(crate::console_input::Typed),
     /// The program goes on without this agent: with other settings, or not at all.
     Leave,
@@ -363,6 +365,8 @@ struct Task {
     peeked: Instant,
     /// So many times in a row the model could not be reached.
     trouble: u32,
+    /// No automatic inference on the same words after a relay loses the response.
+    relay_wait: bool,
     /// Nothing more to do until the user speaks again.
     resting: bool,
     /// The user does the next step by hand, and is shown the one after it once they have.
@@ -417,11 +421,6 @@ struct Task {
 }
 
 impl Task {
-    /// Whether it wants to press there although it has been told that a second look did not find it at that place.
-    fn insists(&self, p: (i32, i32)) -> bool {
-        self.not_there.len() >= NOT_THERE_MOST || self.not_there.iter().any(|o| (o.0 - p.0).abs().max((o.1 - p.1).abs()) <= SAME_PLACE)
-    }
-
     fn new(id: u64, whole: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -452,6 +451,7 @@ impl Task {
             still: false,
             peeked: now,
             trouble: 0,
+            relay_wait: false,
             resting: false,
             step: false,
             lasting: false,
@@ -707,6 +707,7 @@ struct Past {
 
 struct Flight {
     t0: Instant,
+    prepared: Option<Instant>,
     why: &'static str,
     basis: Basis,
     /// None for a question over the line: its answer is read to the end in any case, so that its cost is known.
@@ -846,7 +847,7 @@ struct Placed {
 impl Flight {
     fn new(why: &'static str, basis: Basis, known: Known, quick: bool, abort: Option<AbortHandle>) -> Self {
         let (now, think) = (Instant::now(), known.think);
-        Self { t0: now, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
+        Self { t0: now, prepared: None, why, basis, abort, cancel: None, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: now, heard_of: now, misread: false, first: None, ahead: None, ask: None, plain: false, unsure: None, thoughts: String::new(), spoke: false }
     }
 
     /// Only looks after the marks.
@@ -949,6 +950,7 @@ pub struct Agent {
     pub opts: Opts,
     hearing: Hearing,
     live_decisions: live_decisions::Order,
+    speech: speech_flow::Flow,
     /// Presses of the key to talk with whose words have not been passed on yet.
     talks: VecDeque<Talk>,
     /// Where the taskbar is on the display with this point.
@@ -1137,6 +1139,7 @@ impl Agent {
             task: Task::new(1, matches!(hearing, Hearing::Held(_))),
             hearing,
             live_decisions: Default::default(),
+            speech: Default::default(),
             talks: VecDeque::new(),
             taskbar,
             unwritten: None,
@@ -1239,6 +1242,10 @@ impl Agent {
         self.counter
     }
 
+    pub fn set_programs(&mut self, names: Vec<String>) {
+        self.speech.programs = names;
+    }
+
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Ev>) {
         let t0 = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(40));
@@ -1332,6 +1339,8 @@ impl Agent {
             Ev::Clear(id, len, clear) => self.on_clear(id, len, clear),
             Ev::Meant(m) => self.on_meant(m),
             Ev::Weighed(w) => self.on_weighed(w),
+            Ev::ResumeSaved => self.resume_saved_task(),
+            Ev::ClearSaved => self.clear_saved_tasks(),
             Ev::Typed(t) => self.on_typed(t),
             Ev::Leave => {}
         }
@@ -1343,6 +1352,9 @@ impl Agent {
     fn bar(&self) -> Option<Bar> {
         if !self.session.as_ref().is_some_and(|s| s.up) {
             return None;
+        }
+        if let Some(message) = self.transcript_issue() {
+            return Some(self.at_the_top(message, true, false));
         }
         let t = &self.task;
         let at_work = (!t.resting || t.waiting.is_some() || t.step) && !self.halted && (self.paused.is_none() || self.pause().is_some());
@@ -1486,6 +1498,11 @@ impl Agent {
             hears: self.recording() || self.coming || up && matches!(self.hearing, Hearing::Always { .. }) && self.monitor.voice(),
             mic: if live { up } else { self.recording() },
             typed_only: matches!(self.hearing, Hearing::Held(None)),
+            voice_error: self.speech.error.clone(),
+            pending_task: self.task.engaged && self.task.finished.is_none(),
+            paused: self.paused.is_some(),
+            suspended: self.speech.saved.len(),
+            resume_name: self.speech.saved.last().map(|t| t.label.clone()),
             question: self.confirm.as_ref().map(|c| c.what.clone()),
             lost: self.reopen.is_some(),
             place: self.view.displays().get(self.display).map(|d| ([d.x, d.y, d.w as i32, d.h as i32], d.scale as f32 / 100.0)),
@@ -1518,6 +1535,10 @@ impl Agent {
     // ---- session ----
 
     fn open_session(&mut self) {
+        if self.transcription_has_failed() && !self.quiet && !self.repair_hearing() {
+            self.show_bar();
+            return;
+        }
         self.off = false;
         self.live_decisions = Default::default();
         if self.ledger.exhausted() {
@@ -1559,17 +1580,13 @@ impl Agent {
             }
         }
         let vision = self.vision.clone();
-        let hold = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
-        let (warm_up, whole) = (self.cfg.model.quick, self.whole());
+        // A connection can be warmed without submitting an unused inference or reserving its cost.
+        let whole = self.whole();
         if let Some(l) = self.line() {
             l.open();
         }
         tokio::spawn(async move {
             vision.warm().await;
-            // the first request after a while is about half a second slower on the server side
-            if let Some(h) = hold.filter(|_| warm_up) {
-                vision.ask(Ask::quick(Task::new(0, whole).quick_prompt(), (false, false)), h, |_, _| ()).await;
-            }
         });
         self.session = Some(s);
         self.last_voice = Instant::now();
@@ -1702,6 +1719,8 @@ impl Agent {
     }
 
     fn close_session(&mut self, why: &str) {
+        self.speech.cancel_pending();
+        ui::transcript("");
         self.quiet = false;
         if let Some(s) = self.session.take() {
             self.finish_session(s);
@@ -1738,17 +1757,28 @@ impl Agent {
                     self.after_the_break();
                 }
             }
+            #[cfg(test)]
             ListenEv::Heard { event, text, end_ms } => {
                 if event.as_deref().is_some_and(|id| self.live_decisions.contains(id)) { return; }
+                if self.live_fragment(&event, &text, end_ms) { return; }
                 let before = self.task.heard.len();
                 self.on_heard(&text, end_ms);
                 let end = (self.task.heard.len() > before).then_some(self.task.heard.len());
                 self.live_decisions.heard(event, self.task.id, end);
             }
+            ListenEv::Transcript(patch) => self.on_live_transcript(patch),
             ListenEv::Words { text, began, ended, more } => self.on_words(&text, began, ended, more),
             ListenEv::Coming(more) => self.on_coming(more),
+            ListenEv::SpeechStarted { began } => self.voice_started(began),
+            ListenEv::TranscriptionFailed(error) => self.on_transcription_failed(&error),
             ListenEv::Decision { source, addressed, actionable, think } => {
+                if !addressed.is_finite() || !actionable.is_finite() || !(0.0..=1.0).contains(&addressed) || !(0.0..=1.0).contains(&actionable) { return; }
+                if self.live_verdict(source.as_deref(), addressed, actionable) { return; }
                 let Some(end) = self.live_decisions.covered(source.as_deref(), self.task.id, self.task.heard.len()) else { return };
+                if !self.transcript_verdict(source.as_deref(),addressed,actionable) {
+                    self.live_decisions.applied(source.as_deref());
+                    return;
+                }
                 self.live_decisions.applied(source.as_deref());
                 if !self.task.dealt_with() {
                     self.task.think = think;
@@ -1823,6 +1853,7 @@ impl Agent {
             return;
         }
         self.take_down(text, now, now, end_ms);
+        ui::transcript(&self.task.utterance);
     }
 
     /// Words of somebody who may still be speaking, and may not mean us. With Live they come while they are being said.
@@ -1893,6 +1924,8 @@ impl Agent {
             return; // nothing new was said since then
         }
         self.let_quick_ones_go();
+        if self.open_mic() && !self.coming && actionable >= self.cfg.live.act_gate && addressed >= gate
+            && self.local_app(&self.task.heard.clone(), true) { return; }
         self.ask_quick(doubt);
         let len = self.task.heard.len();
         if actionable < self.cfg.live.act_gate || self.flights.values().any(|f| !f.quick && !f.used && f.ahead.is_none() && f.known.heard == len) {
@@ -1955,6 +1988,10 @@ impl Agent {
         }
         self.spoken_to();
         (self.task.addressed, self.stopped) = (addressed, false);
+        self.dispatch_app(name, frame, now);
+    }
+
+    fn dispatch_app(&mut self, name: String, frame: Arc<Frame>, now: Instant) {
         let (id, spent) = (self.next_id(), self.ledger.model());
         self.task.begun.get_or_insert((now, spent));
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: self.task.open, whole: self.task.whole, awaits: false, clearing: false, preferences: self.preferences(), asked: now };
@@ -2077,6 +2114,11 @@ impl Agent {
     }
 
     fn ask(&mut self, why: &'static str) {
+        if self.speech.switching() || self.task.relay_wait { return; }
+        if self.task.unnamed >= MISSED_LIMIT || self.task.not_there.len() >= MISSED_LIMIT {
+            ui::note(ui::t("没有确认目标，已停下。请指出位置或换个说法。", "Target not verified. Point it out or try describing it again."));
+            return self.stop_task("target could not be verified");
+        }
         let looks = after_marks(why);
         // while the user has the mouse, the model may still draw along with what they say
         let along = self.along(why);
@@ -2096,7 +2138,14 @@ impl Agent {
         self.held = None;
         self.let_hang(self.first_patience());
         if self.acting.is_some() || self.flights.values().filter(|f| !f.quick && !f.hedged).count() >= self.cfg.model.max_parallel && !self.give_way(why) {
-            self.dirty = true;
+            // A timer observing the same unfinished answer is not another utterance.
+            // Keep an existing wake-up (or an actual new suffix), but don't create a
+            // phantom "new words" request after a slow answer has already finished.
+            let duplicate = matches!(why, "silence" | "meanwhile") && self.flights.values().any(|f| {
+                !f.quick && !f.used && !f.looks() && f.ahead.is_none() &&
+                f.known.task == self.task.id && f.known.heard == self.task.heard.len()
+            });
+            self.dirty |= !duplicate;
             return;
         }
         let Some(frame) = self.picture() else {
@@ -2183,6 +2232,12 @@ impl Agent {
             text += &format!("\n{}", self.vision.prompts.note("crossed", &[]));
         }
         text += &self.notes(why, think, clearing);
+        if why == "resumed task" {
+            text += "\nResuming a saved task after an interruption. This screen and focus may have changed. Inspect the current state before continuing. Never repeat any completed action or already typed prefix; if uncertain, ask the user before sending or submitting.";
+        }
+        if !self.speech.saved.is_empty() {
+            text += "\nThis is an explicit temporary request. Complete only this request; the client resumes the previous task.";
+        }
         text += &self.state(&frame, size);
         let link = conn.map(|conn| Link {
             conn,
@@ -2194,9 +2249,9 @@ impl Agent {
             // nothing goes on from an answer, so nothing else would ever end it
             self.filmed = None;
         }
-        let ask = Ask { frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
+        let ask = Ask { id, frame: Some(frame), cross, back, text, marks: (false, false), views, film, think, size, scale, link, open: self.task.open, plain: false };
         // what is asked while the user still talks waits for a word of its own
-        let twin = self.cfg.provider.twice && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
+        let twin = self.cfg.provider.twice && why != "bounded history" && !looks && !ask.open && !matches!(why, "hedge" | AFRESH | AHEAD) && self.unheard == 0;
         if let Some(hold) = twin.then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images)).flatten() {
             let id = self.next_id();
             self.log.ev("twin", json!({"id": id, "of": id - 1}));
@@ -2222,10 +2277,10 @@ impl Agent {
         if after.is_zero() || busy || self.unheard > 1 || self.flights.values().any(|f| f.plain || !f.quick && f.got) {
             return;
         }
-        let Some((&of, f)) = self.flights.iter_mut().rfind(|(_, f)| f.ask.is_some() && f.ahead.is_none() && f.t0.elapsed() > after) else { return };
+        let Some((&of, f)) = self.flights.iter_mut().rfind(|(_, f)| f.ask.is_some() && f.ahead.is_none() && f.prepared.is_some_and(|at| at.elapsed() > after)) else { return };
         let (ms, why, mut ask, mut basis, mut known) = (f.t0.elapsed().as_millis() as u64, f.why, f.ask.take().expect("just looked"), f.basis.clone(), f.known.clone());
         // its twin was asked the same
-        self.flights.values_mut().filter(|f| f.t0.elapsed() > after).for_each(|f| f.ask = None);
+        self.flights.values_mut().filter(|f| f.prepared.is_some_and(|at| at.elapsed() > after)).for_each(|f| f.ask = None);
         let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, ask.images()) else { return };
         if let Some(frame) = self.picture().filter(|f| f.display == basis.frame.display) {
             (ask.frame, known.frame) = (Some(frame.clone()), frame.clone());
@@ -2280,6 +2335,7 @@ impl Agent {
         let new = self.task.heard.len() > self.task.meant;
         self.task.spoken_to();
         if new {
+            if std::mem::take(&mut self.task.relay_wait) { self.no_trouble(); }
             self.from_the_start();
         }
     }
@@ -2292,9 +2348,19 @@ impl Agent {
     /// What hangs may still answer, but it takes nobody's place any more; where one question at a time is to be paid for, it is given up. True if
     /// there was something.
     fn let_hang(&mut self, after: Duration) -> bool {
+        // A normal custom service has a single paid attempt. A slow first
+        // token must not silently turn it into a speculative second one.
+        if self.cfg.provider.api == crate::config::Api::Custom && self.cfg.provider.one_by_one() {
+            if !self.troubled && self.flights.values().any(|f| !f.quick && !f.got && !f.looks()
+                && f.prepared.is_some_and(|sent| f.heard_of.max(sent).elapsed() > after))
+            {
+                self.trouble(Trouble::Quiet(crate::config::Api::Custom));
+            }
+            return false;
+        }
         // one that can be heard thinking is not late
         let (ponders, heard) = (self.vision.ponders(), self.vision.lenient());
-        let hangs = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > after).map(|f| f.hedged = true).count() > 0;
+        let hangs = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && f.prepared.is_some_and(|at| (if heard { f.heard_of.max(at) } else { at }).elapsed() > after)).map(|f| f.hedged = true).count() > 0;
         if hangs && self.cfg.provider.one_by_one() {
             self.drop_for(SILENT, |f| f.hedged && !f.plain);
         }
@@ -2736,6 +2802,7 @@ impl Agent {
 
     /// Words only, no screenshot: much faster, and enough to know that an app has to be opened. `doubt`: Live names one, but is not sure.
     fn ask_quick(&mut self, doubt: bool) {
+        if self.speech.switching() || self.task.relay_wait { return; }
         self.look_up_what_is_kept();
         let len = self.task.heard.len();
         let quick = || self.flights.values().filter(|f| f.quick);
@@ -2773,6 +2840,7 @@ impl Agent {
     }
 
     fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
+        let ask = Ask { id, ..ask };
         let (quick, lined) = (ask.frame.is_none(), ask.link.is_some());
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
@@ -2811,11 +2879,33 @@ impl Agent {
     }
 
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        if id < self.speech.floor { return; }
         // nobody else is at work, or this answer has been drawing so far
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let in_sight = matches!(&e, ModelEv::Call { action, .. } if self.in_sight(id, action, size));
         let by_task = self.by_task();
         let Some(f) = self.flights.get_mut(&id) else { return self.too_late(id, e) };
+        match e {
+            ModelEv::Prepared(at) => {
+                f.prepared = Some(at);
+                self.log.ev("prepared", json!({"id":id, "ms":at.saturating_duration_since(f.t0).as_millis() as u64}));
+                return;
+            }
+            ModelEv::HistoryRebuild => {
+                let retry = f.known.task == self.task.id && !f.used && !f.quick && !f.looks() && self.head.is_some() && f.why != "bounded history";
+                self.flights.remove(&id);
+                self.log.ev("history_rebuild", json!({"id":id,"sent":false,"rebuild":retry}));
+                if retry && self.acting.is_none() && self.flights.values().all(|f| f.quick) {
+                    self.begin_anew("bounded history");
+                    self.ask("bounded history");
+                } else if !retry && self.flights.is_empty() && self.acting.is_none() {
+                    self.stop_task("request exceeds local history budget");
+                    ui::note(ui::t("请求内容过大，请缩短任务后重试。", "Request too large. Try a shorter task."));
+                }
+                return;
+            }
+            _ => {}
+        }
         f.heard_of = Instant::now();
         if !f.quick && !matches!(e, ModelEv::Failed(_) | ModelEv::Alive | ModelEv::Coming) {
             self.unheard = 0;
@@ -2865,17 +2955,17 @@ impl Agent {
                 }
             }
             ModelEv::Call { action, call, target: Some(t) } if !only_marks && t.gone && !f.quick && self.acting.as_ref().is_none_or(|a| a.flight == id && !a.closed)
-                && let Some((x, y)) = action.point().map(|p| frame.to_desktop(p.0, p.1, size)) && !self.task.insists((x, y)) =>
+                && let Some((x, y)) = action.point().map(|p| frame.to_desktop(p.0, p.1, size)) =>
             {
                 (f.got, f.won, f.misread) = (true, true, true);
                 self.task.not_there.push((x, y));
                 self.log.ev("not_there", json!({"id": id, "ms": ms, "action": action.name(), "on": self.log.private(&t.what), "at": [x, y]}));
                 say!("→ 放大后没找到要点的目标，已退回模型重新看");
-                self.send_back(id, &action.name(), format!("{NOT_THERE} “{}”. Find it on the new screenshot and press it where it is; if you are certain that it is this place, press it again", clip(&t.what, WHAT)), call);
+                self.send_back(id, &action.name(), format!("{NOT_THERE} “{}”. Find a distinct, verifiable target on the new screenshot or use a keyboard shortcut; do not repeat a blind press", clip(&t.what, WHAT)), call);
             }
             // a service of the user's own need not keep to what is asked for
             ModelEv::Call { action: action @ (Action::Click { .. } | Action::DoubleClick { .. } | Action::RightClick { .. }), call, target: None }
-                if self.cfg.provider.precise && !only_marks && !f.quick && self.task.unnamed < UNNAMED_MOST && self.acting.as_ref().is_none_or(|a| a.flight == id && !a.closed) =>
+                if self.cfg.provider.precise && !only_marks && !f.quick && self.acting.as_ref().is_none_or(|a| a.flight == id && !a.closed) =>
             {
                 (f.got, f.won, f.misread) = (true, true, true);
                 self.task.unnamed += 1;
@@ -2884,7 +2974,7 @@ impl Agent {
                 self.send_back(id, &action.name(), format!("{UNNAMED} — {}", self.vision.how_to_write(&action.name())), call);
             }
             ModelEv::Coming => f.alive = Instant::now(),
-            ModelEv::Alive => {}
+            ModelEv::Alive | ModelEv::Prepared(_) | ModelEv::HistoryRebuild => {}
             ModelEv::Thought(t) => f.thoughts += &t,
             ModelEv::Misread { name, written, call } => {
                 f.got = true;
@@ -3117,6 +3207,21 @@ impl Agent {
                     return; // the request with the screenshot does the same job; and marks can do without a second look
                 }
                 let known = Trouble::of(&err, self.cfg.provider.api);
+                if self.cfg.provider.api == crate::config::Api::Custom && !quick && !looks && !self.dirty
+                    && self.flights.values().all(|other| other.quick || other.used)
+                {
+                    self.task.relay_wait = true;
+                    self.task.again = None;
+                    self.task.waiting = None;
+                    self.task.resting = true;
+                    self.put_off = None;
+                    self.held = None;
+                    self.flight_over(id, "", None, None);
+                    self.log.ev("relay_wait", json!({"id":id,"automatic_retry":false}));
+                    let cause = known.filter(|t| t.lasts() || matches!(t, Trouble::Offline | Trouble::Unreachable(_) | Trouble::Busy(_)));
+                    self.trouble(cause.unwrap_or(Trouble::Uncertain));
+                    return;
+                }
                 self.task.trouble = if known.is_some_and(Trouble::lasts) { RETRIES } else { self.task.trouble } + 1;
                 let acted = self.task.steps.iter().any(|s| s.flight == id);
                 // others are still on their way, but the user has watched nothing happen for long enough to be told
@@ -3190,6 +3295,13 @@ impl Agent {
 
     /// The user has pressed the button beside a trouble, or has done something about it.
     fn try_again(&mut self) {
+        if self.transcript_issue().is_some() { return; }
+        if self.cfg.provider.api == crate::config::Api::Custom && self.cfg.provider.one_by_one() {
+            let wait = self.patience();
+            self.drop_for(SILENT, |f| !f.quick && !f.got && !f.looks()
+                && f.prepared.is_some_and(|sent| f.heard_of.max(sent).elapsed() > wait));
+        }
+        self.task.relay_wait = false;
         self.from_the_start();
         self.no_trouble();
         self.let_hang(self.patience());
@@ -3341,6 +3453,7 @@ impl Agent {
             self.task.was = self.name.take().filter(|_| !self.halted);
             (self.task.step, self.task.told, self.task.lasting) = (false, false, false);
             self.tell("做完了");
+            self.speech.completed(Instant::now());
             say!("✓ 完成");
         }
     }
@@ -3767,8 +3880,11 @@ impl Agent {
         let (flight, point) = (a.flight, action.point());
         a.idle = None;
         let goes_down = action.presses() || action.grabs();
-        let sure = point.or_else(|| self.tip.last()).is_some_and(|p| self.task.insists(p));
-        let look = target.as_ref().filter(|_| self.cfg.provider.precise && goes_down && !sure).map(|t| t.what.clone());
+        if goes_down && (self.cfg.provider.precise || target.as_ref().is_some_and(|t| t.small)) {
+            // Repeating the same step never weakens the guard for a narrow control.
+            a.basis.insist = false;
+        }
+        let look = target.as_ref().filter(|_| self.cfg.provider.precise && goes_down).map(|t| t.what.clone());
         let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row, look };
         a.pressed.extend(point);
         self.task.steps.push(Step { flight, point, call, small: target.as_ref().is_some_and(|t| t.small), what: target.map(|t| clip(&t.what, WHAT)), private: action.private(), acts: vec![action.clone()], ..Step::plain(id, &action.describe(), &action.label(), STARTED) });
@@ -3876,6 +3992,12 @@ impl Agent {
             say!("  以管理员身份运行本程序才能操作此窗口");
         }
         self.task.touched = Instant::now();
+        if self.speech.local_open.take() == Some((self.task.id, self.task.heard.len())) &&
+            going && matches!(o.kind, Kind::Done { changed: true }) && self.confirm.is_none() && !self.speaking()
+        {
+            self.finish();
+            return;
+        }
         match o.kind {
             Kind::Done { .. } => {
                 self.task.wait_anew();
@@ -3897,7 +4019,7 @@ impl Agent {
         let Some(a) = st.acts.first().filter(|a| a.presses() || a.grabs()) else { return false };
         let named = st.point.or_else(|| self.tip.last());
         match (&o.kind, o.notes.pressed) {
-            (Kind::Stale(why), _) if *why == NOT_SEEN => {
+            (Kind::Stale(why), _) if *why == NOT_SEEN || *why == NOT_CLEAR => {
                 self.task.not_there.extend(named);
                 return false;
             }
@@ -3967,6 +4089,8 @@ impl Agent {
 
     /// End the current task. It is kept, for the user may want to go on with it.
     fn stop_task(&mut self, why: &str) {
+        ui::transcript("");
+        self.speech.cancel_pending();
         self.drop_work();
         (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
@@ -4098,6 +4222,12 @@ impl Agent {
             }
             GuardEv::Session(false) => {
                 self.off = true;
+                if self.session.is_none() && self.transcription_has_failed() {
+                    self.speech.error = None;
+                    self.stop_task(HOTKEY);
+                    self.show_bar();
+                    return;
+                }
                 if self.reopen.take().is_some() {
                     self.stop_task(HOTKEY);
                 }
@@ -4277,6 +4407,8 @@ impl Agent {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        if self.transcription_has_failed() && self.session.is_none() { return; }
+        if self.poll_interjection(now) { return; }
         self.show(now);
         if let Some((why, said)) = self.vision.fast().news() {
             self.on_fast(why, &said);

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use tokio::sync::Semaphore;
 
 /// DeepSeek takes at most 120 seconds at a time. What is longer goes in pieces of at most this many samples.
 const PIECE: usize = 110 * RATE as usize;
@@ -29,7 +29,7 @@ const GRAIN: usize = RATE as usize / 50;
 /// So many grains have to be loud enough before anybody has said anything.
 const WORDS: usize = 5;
 const PATIENCE: Duration = Duration::from_secs(40);
-const AGAIN: Duration = Duration::from_millis(600);
+const IN_FLIGHT: usize = 2;
 
 /// Quieter than this is always quiet, whatever the room is like.
 const QUIET: f32 = 0.015;
@@ -113,12 +113,20 @@ pub fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
 }
 
 /// Where this service is asked, and the fields that go along with the recording.
-fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
+fn request(to: &Transcribe) -> (String, Vec<(&str, String)>) {
     match to.api {
         Api::OpenAi | Api::Custom => {
-            let mut fields = vec![("model", to.model.as_str())];
-            fields.extend(to.languages.iter().map(|l| ("languages[]", l.as_str())));
-            fields.extend(to.keywords.iter().map(|k| ("keywords[]", k.as_str())));
+            let mut fields = vec![("model", to.model.clone())];
+            if at(&to.url, "models") == at(crate::config::OPENAI_URL, "models") {
+                fields.extend(to.languages.iter().cloned().map(|l| ("languages[]", l)));
+                fields.extend(to.keywords.iter().cloned().map(|k| ("keywords[]", k)));
+            } else {
+                if to.languages.len() == 1 { fields.push(("language", to.languages[0].clone())); }
+                let mut hints = vec![];
+                if to.languages.len() > 1 { hints.push(format!("Languages: {}.", to.languages.join(", "))); }
+                if !to.keywords.is_empty() { hints.push(to.keywords.join(", ")); }
+                if !hints.is_empty() { fields.push(("prompt", hints.join(" "))); }
+            }
             (at(&to.url, "audio/transcriptions"), fields)
         }
         // nothing can be chosen there
@@ -131,9 +139,6 @@ fn text(answer: &Value) -> Option<String> {
     Some(answer["text"].as_str()?.trim().into())
 }
 
-/// After so many failures in a row, and no success, nobody writes along any more: whatever stands between us and OpenAI does not let it through.
-const HOPELESS: u32 = 2;
-
 pub struct Transcriber {
     http: reqwest::Client,
     key: Key,
@@ -141,12 +146,12 @@ pub struct Transcriber {
     /// How the service wants to be asked that the user has brought along.
     own: Option<Heard>,
     along: OnceLock<Along>,
-    failures: AtomicU32,
+    slots: Semaphore,
 }
 
 impl Transcriber {
     pub fn new(to: Transcribe, key: Key) -> Result<Self> {
-        Ok(Self { http: crate::vision::client()?, key, to, own: None, along: OnceLock::new(), failures: AtomicU32::new(0) })
+        Ok(Self { http: crate::vision::client()?, key, to, own: None, along: OnceLock::new(), slots: Semaphore::new(IN_FLIGHT) })
     }
 
     pub fn by(self, own: Option<Heard>) -> Self {
@@ -175,15 +180,7 @@ impl Transcriber {
 
     /// Whoever writes down what is said while it is being said; None: there is only this one, who needs the pauses.
     pub fn along(&self, ledger: &Ledger) -> Option<&Along> {
-        self.line(ledger).filter(|_| self.failures.load(Ordering::Relaxed) < HOPELESS)
-    }
-
-    pub fn went_along(&self, well: bool) {
-        // one that has worked before is only gone for a moment
-        match well {
-            true => self.failures.store(0, Ordering::Relaxed),
-            false => drop(self.failures.fetch_add(1, Ordering::Relaxed)),
-        }
+        self.line(ledger)
     }
 
     /// Open the connection ahead of the first recording.
@@ -200,7 +197,7 @@ impl Transcriber {
         let t0 = Instant::now();
         let all = pieces(sound, self.longest());
         let n = all.len();
-        let went = futures_util::future::try_join_all(all.into_iter().map(|p| self.one(p, ledger))).await;
+        let went = self.parts(all, ledger).await;
         let ms = t0.elapsed().as_millis() as u64;
         let seconds = sound.len() as f64 / RATE as f64;
         match went {
@@ -220,8 +217,14 @@ impl Transcriber {
     /// What was said between two pauses, or why that is not known.
     pub async fn piece(&self, sound: &[i16], ledger: &Ledger) -> Result<String, String> {
         // whoever whispers makes no pauses
-        let all = pieces(sound, self.longest()).into_iter().map(|p| self.one(p, ledger));
-        futures_util::future::try_join_all(all).await.map(|t| join(&t)).map_err(|e| self.key.redact(&format!("{e:#}")))
+        self.parts(pieces(sound, self.longest()), ledger).await.map(|t| join(&t)).map_err(|e| self.key.redact(&format!("{e:#}")))
+    }
+
+    async fn parts(&self, sound: Vec<&[i16]>, ledger: &Ledger) -> Result<Vec<String>> {
+        let mut words = vec![];
+        // A rejected or uncertain part never causes later parts to be uploaded.
+        for part in sound { words.push(self.one(part, ledger).await?); }
+        Ok(words)
     }
 
     /// So many samples at a time.
@@ -234,6 +237,17 @@ impl Transcriber {
     }
 
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
+        self.one_with_timeout(sound, ledger, PATIENCE).await
+    }
+
+    async fn one_with_timeout(&self, sound: &[i16], ledger: &Ledger, patience: Duration) -> Result<String> {
+        tokio::time::timeout(patience, async {
+            let _slot = self.slots.acquire().await.context("转写已停止")?;
+            self.one_attempt(sound, ledger).await
+        }).await.context("语音转写请求超时；处理结果未知，未自动重试")?
+    }
+
+    async fn one_attempt(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
         if self.own.as_ref().is_some_and(|h| h.open(&self.to.model).is_some())
             && let Some(line) = self.line(ledger)
         {
@@ -243,24 +257,15 @@ impl Transcriber {
             return Ok(line.write(rx, |_| ()).await?.text);
         }
         let (url, fields) = request(&self.to);
+        let fields: Vec<_> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = bytes::Bytes::from(if self.own.is_none() { form(&fields, &wav(sound, RATE)) } else { vec![] });
-        let ask = async || -> Result<(reqwest::StatusCode, String)> {
-            if let Some(h) = &self.own {
-                let key = self.key.bearer();
-                let asked = crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), sound);
-                return tokio::time::timeout(PATIENCE, asked).await.context("请求超时")?;
-            }
-            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body.clone()).send();
-            let r = tokio::time::timeout(PATIENCE, r).await.context("请求超时")??;
-            Ok((r.status(), tokio::time::timeout(PATIENCE, r.text()).await.context("回答中断")??))
+        let (status, answer) = if let Some(h) = &self.own {
+            let key = self.key.bearer();
+            crate::hearing::ask(&self.http, h.way, &h.address, &self.to.model, Some(&key), sound).await?
+        } else {
+            let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", FORM).body(body).send().await?;
+            (r.status(), r.text().await?)
         };
-        let mut got = ask().await;
-        // a busy service or a lost connection may be over in a moment; anything else would only fail again
-        if got.as_ref().map_or(true, |(s, _)| s.is_server_error() || s.as_u16() == 429) {
-            tokio::time::sleep(AGAIN).await;
-            got = ask().await;
-        }
-        let (status, answer) = got?;
         if !status.is_success() {
             bail!("HTTP {status}: {}", answer.chars().take(300).collect::<String>());
         }
@@ -338,7 +343,7 @@ pub mod tests {
     }
 
     pub fn to(api: Api, url: &str) -> Transcribe {
-        Transcribe { api, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6, streaming_model: String::new(), streaming_delay: "low".into(), streaming_usd_per_hour: 3.6 }
+        Transcribe { api, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6, streaming_model: String::new(), streaming_delay: "low".into(), streaming_usd_per_hour: 3.6, speech_protocol: "auto".into() }
     }
 
     struct Desk {
@@ -440,7 +445,7 @@ pub mod tests {
         assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本");
         let q = got.recv().await.unwrap();
         assert!(q.head.starts_with("post /audio/transcriptions "), "{}", q.head);
-        for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"languages[]\"\r\n\r\nzh\r\n", "name=\"languages[]\"\r\n\r\nen\r\n", "name=\"keywords[]\"\r\n\r\n记事本\r\n"] {
+        for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"prompt\"\r\n\r\nLanguages: zh, en. 记事本\r\n"] {
             assert!(q.fields.contains(part), "{part}: {}", q.fields);
         }
     }
@@ -466,15 +471,82 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_service_gets_a_second_chance_and_a_refusal_is_told_without_the_key() {
+    async fn busy_or_refused_recordings_are_not_retried_and_errors_hide_the_key() {
         let d = desk("busy");
-        let (url, _got) = stand_in(|n, _| if n == 0 { (503, "busy".into()) } else { (200, r#"{"text":"好"}"#.into()) }).await;
-        let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("k")).unwrap();
-        assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "好");
+        for status in [404, 429, 503] {
+            let (url, mut got) = stand_in(move |n, _| if n == 0 { (status, "unavailable".into()) } else { (200, r#"{"text":"不应重试"}"#.into()) }).await;
+            let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("k")).unwrap();
+            assert!(format!("{:#}", s.write_down(&speech(0.2), &d.ledger, &d.log).await.unwrap_err()).contains(&status.to_string()));
+            assert!(got.recv().await.is_some() && got.try_recv().is_err());
+        }
         let (url, mut got) = stand_in(|_, _| (401, "bad key secret-key".into())).await;
         let s = Transcriber::new(to(Api::DeepSeek, &url), Key::fake("secret-key")).unwrap();
         let e = format!("{:#}", s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap_err());
         assert!(e.contains("401") && e.contains("[key]") && !e.contains("secret-key"), "{e}");
         assert!(got.recv().await.is_some() && got.try_recv().is_err(), "asked once");
+    }
+
+    #[test]
+    fn official_and_compatible_form_fields_stay_separate() {
+        let mut to = to(Api::OpenAi, "https://speech.example/v1");
+        to.languages = vec!["zh".into()];
+        let (_, fields) = request(&to);
+        assert!(fields.contains(&("language", "zh".into())));
+        assert!(fields.contains(&("prompt", "记事本".into())));
+        assert!(!fields.iter().any(|(name, _)| name.ends_with("[]")));
+        to.url = crate::config::OPENAI_URL.into();
+        let (_, fields) = request(&to);
+        assert!(fields.contains(&("languages[]", "zh".into())));
+        assert!(fields.contains(&("keywords[]", "记事本".into())));
+    }
+
+    #[tokio::test]
+    async fn one_total_transcription_deadline_does_not_retry_an_unknown_outcome() {
+        let d = desk("deadline");
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", tcp.local_addr().unwrap());
+        let (sent, mut got) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = tcp.accept().await {
+                let _ = sent.send(());
+                tokio::spawn(async move {
+                    let mut bytes = [0; 4096];
+                    let _ = socket.read(&mut bytes).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = socket.write_all(b"{}").await;
+                });
+            }
+        });
+        let s = Transcriber::new(to(Api::OpenAi, &url), Key::fake("unit-test")).unwrap();
+        let began = Instant::now();
+        let error = s.one_with_timeout(&speech(0.2), &d.ledger, Duration::from_millis(160)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("超时"));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(got.recv().await.is_some() && got.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transcriber_instances_bound_parallel_requests_across_recordings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let (now, most) = (active.clone(), peak.clone());
+        let (url, _requests) = stand_in(move |_, _| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            now.fetch_sub(1, Ordering::SeqCst);
+            (200, r#"{"text":"好"}"#.into())
+        }).await;
+        let d = desk("parallel-limit");
+        let by = Transcriber::new(to(Api::OpenAi, &url), Key::fake("unit-test")).unwrap();
+        let sound = speech(0.2);
+        let all = futures_util::future::join_all((0..6).map(|_| by.piece(&sound, &d.ledger))).await;
+        assert!(all.iter().all(Result::is_ok));
+        assert!(peak.load(Ordering::SeqCst) <= IN_FLIGHT);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 }

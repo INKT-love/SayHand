@@ -346,7 +346,7 @@ async fn it_is_told_when_the_user_is_done_and_how_much_it_took() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_key_records_until_it_is_let_go() {
     let (url, mut got) = service::stand_in(|n, _| match n {
-        0..=3 => (503, "busy".into()),
+        0 => (503, "busy".into()),
         _ => (200, r#"{"request_id":"1","text":"打开记事本。","duration_ms":900}"#.into()),
     })
     .await;
@@ -374,11 +374,13 @@ async fn the_key_records_until_it_is_let_go() {
     r.a.on_guard(GuardEv::Talk(false));
     assert!(!r.a.key_is_down() && r.a.listening());
     next(&mut r).await;
-    let first = got.recv().await.unwrap().samples;
+    let first = tokio::time::timeout(Duration::from_secs(8), got.recv()).await
+        .expect("the synthetic transcription request did not reach the loopback server").unwrap().samples;
     let seconds = first.len() as f64 / crate::audio::RATE as f64;
     assert!((0.7..1.3).contains(&seconds), "as long as the key was held, and a little for the last word: {seconds}");
-    assert!(r.a.task.heard.is_empty() && r.a.unwritten.is_some(), "the service failed every time, but nothing is lost");
-    // a tap sends the same again
+    assert!(r.a.task.heard.is_empty() && r.a.unwritten.is_none(), "a failed recording is not retained for an implicit resend");
+    assert!(got.try_recv().is_err(), "the uncertain upload was attempted once");
+    // A tap with no new speech must not resend the old recording.
     r.a.opts.source = Source::Wav({
         let f = r.dir.join("silence.wav");
         std::fs::write(&f, crate::transcriber::wav(&vec![0; 24000], crate::audio::RATE)).unwrap();
@@ -387,12 +389,19 @@ async fn the_key_records_until_it_is_let_go() {
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
     next(&mut r).await;
-    for _ in 0..4 {
-        assert_eq!(got.recv().await.unwrap().samples, first);
-    }
+    assert!(got.try_recv().is_err());
+    r.a.opts.source = Source::Wav(r.dir.join("speech.wav"));
+    r.a.on_guard(GuardEv::Talk(true));
+    tokio::time::sleep(ms(450)).await;
+    r.a.on_guard(GuardEv::Talk(false));
+    next(&mut r).await;
+    let fresh = tokio::time::timeout(Duration::from_secs(8), got.recv()).await
+        .expect("the second recording never reached the loopback server").unwrap().samples;
+    assert!(fresh.len() < first.len(), "an explicit new recording contains only the new speech");
     assert_eq!((r.a.task.heard.as_str(), r.whys()), ("打开记事本。", vec!["speech"]));
     assert!(r.a.unwritten.is_none());
-    // nothing was said and nothing is left: that is no sentence
+    // A quick tap still records the leading audio: supply actual silence, not the spoken fixture.
+    r.a.opts.source = Source::Wav(r.dir.join("silence.wav"));
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Talk(false));
     next(&mut r).await;
@@ -401,6 +410,20 @@ async fn the_key_records_until_it_is_let_go() {
     r.a.on_guard(GuardEv::Talk(true));
     r.a.on_guard(GuardEv::Toggle);
     assert!(r.a.session.is_none() && !r.a.listening());
+}
+
+#[tokio::test]
+async fn late_failed_recordings_cannot_restore_audio_or_close_a_new_talk() {
+    let mut r = held("stale-asr-failure", None);
+    let old = r.a.talk_begins(false, None, None);
+    r.a.talks.clear();
+    let current = r.a.talk_begins(false, None, None);
+    r.a.on_written(old, Err("转写失败：HTTP 503".into()), Some(Arc::new(vec![1; 100])));
+    assert!(r.a.unwritten.is_none());
+    assert!(r.a.listening());
+    r.a.on_written(current, Ok("打开记事本".into()), None);
+    assert_eq!(r.a.task.heard, "打开记事本");
+    assert!(r.a.session.is_some(), "a stale result has no authority over the current session");
 }
 
 #[tokio::test]
@@ -525,7 +548,7 @@ fn plainly(r: &mut Rig, words: &str) -> (u64, u64) {
     let first = r.flight();
     r.a.on_tick();
     assert_eq!(r.whys().len(), 1, "it has only just begun");
-    std::thread::sleep(Duration::from_millis(80));
+    r.a.on_model(first, (1920, 1080), ModelEv::Prepared(Instant::now() - Duration::from_millis(80)));
     r.a.on_model(first, (1920, 1080), ModelEv::Thought("让我想想".into()));
     r.a.on_tick();
     assert_eq!(r.whys(), ["speech", "speech"], "that it can be heard thinking makes the wait no shorter");
@@ -791,13 +814,25 @@ async fn at_the_normal_speed_one_question_follows_the_other() {
         let (mut r, first, task) = begin(&format!("silent-{}", api.name()), api);
         let pass = |r: &mut Rig, ms: u64| {
             let ms = Duration::from_millis(ms);
-            r.a.flights.values_mut().for_each(|f| (f.t0, f.heard_of) = (f.t0 - ms, f.heard_of - ms));
+            for f in r.a.flights.values_mut() {
+                (f.t0, f.heard_of) = (f.t0 - ms, f.heard_of - ms);
+                f.prepared = Some(f.t0);
+            }
             r.a.on_tick();
         };
         let silent = 3 * r.a.cfg.model.hedge_ms;
         pass(&mut r, silent - 500);
         assert_eq!(r.flight(), first);
         pass(&mut r, 600);
+        if api == Api::Custom {
+            assert!(r.a.troubled && !task.is_finished());
+            assert_eq!((r.whys(), r.flight()), (vec!["speech"], first), "wait for the slow, already paid relay response");
+            r.a.try_again();
+            assert_eq!(r.whys(), ["retry"], "a user request may replace it once");
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(overtaken_tests::lines(&r, "called_off")[0]["for"], SILENT);
+            continue;
+        }
         assert_eq!(r.whys(), ["hedge"]);
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(overtaken_tests::lines(&r, "called_off")[0]["for"], SILENT);
@@ -1208,8 +1243,8 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
     let whole = Whole { screen: (1920, 1080), sent: (1722, 966), scale: 1.0, limit: crate::crops::Limit::Known };
     let (x, y) = whole.on_whole(&whole.near((400, 300)), (500.0, 280.0));
     assert_eq!((x - 400, y - 300), (9, 4));
-    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300), there(1000, 300)];
-    assert_eq!(did, first, "in the order in which it wrote them; what is not there is not pressed; where the second look fails, the place stays");
+    let first = [there(x, y), "type_text(\"你好\")".into(), there(700, 300)];
+    assert_eq!(did, first, "in the order in which it wrote them; what is not there is not pressed; an uncertain second look never presses the original point");
     let all: Vec<Value> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
     let (looks, asks): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["tools"][0]["name"] == "point");
     assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small, and three times each");

@@ -57,6 +57,26 @@ fn all_of(asked: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
     std::iter::from_fn(|| asked.try_recv().ok()).collect()
 }
 
+/// These scenarios go back onto the lane after its unwanted answer has ended. Make that event order explicit: the smaller JPEG can take
+/// longer to encode in debug mode than the sharp one, so their request/response delays cannot establish it. The independent request is
+/// already running; only delivery of its events is held until the abandoned answer has been read to its end.
+async fn abandoned_answer_first(r: &mut Rig) {
+    let independent=r.flight();
+    let mut held=vec![];
+    tokio::time::timeout(Duration::from_secs(8),async {
+        while !r.a.tails.is_empty() {
+            let event=r._ev.recv().await.expect("the model event channel closed before the abandoned answer ended");
+            if matches!(&event,Ev::Model(id,..) if *id==independent) {
+                held.push(event);
+            } else if matches!(event,Ev::Model(..)|Ev::Weighed(_)) {
+                r.a.on(event);
+            }
+        }
+    }).await.expect("the abandoned lane answer never ended");
+    assert!(r.a.flights.contains_key(&independent),"the independent request stays active while the lane finishes");
+    for event in held { r.a.on(event); }
+}
+
 #[tokio::test]
 async fn on_a_plan_everything_goes_over_the_one_line() {
     let mut r = alone("one-lane-waited");
@@ -77,11 +97,14 @@ async fn on_a_plan_what_takes_more_thinking_goes_beside_the_line() {
     let mut r = alone("one-lane-thinks");
     let (mut on_line, mut single) = on_one_lane(&mut r, vec![vec![click(100)], waits(), vec![("done", json!({}))]], vec![vec![click(300)]]).await;
     r.hear("点一下左边", 0.9, 0.9);
+    // This script tests transport choice after complete words, not additional looks triggered by a silence during JPEG encoding.
+    r.a.task.silence_looks = SILENCE_LOOKS;
     r.until("the first step", |r| r.a.task.acts() == 1 && r.asked() == Some("next step")).await;
     r.a.drop_flights(|_| true);
     r.a.task.think = true;
     r.a.ask("new words");
     assert!(r.a.flights[&r.flight()].think);
+    abandoned_answer_first(&mut r).await;
     r.until("the end", |r| r.a.task.finished.is_some()).await;
     let q = single.recv().await.unwrap();
     assert_eq!(q["reasoning"]["effort"], r.a.cfg.provider.think);
@@ -95,10 +118,13 @@ async fn on_a_plan_the_conversation_goes_on_from_the_last_answer_whoever_wanted_
     let mut r = alone("one-lane");
     let (mut on_line, mut single) = on_one_lane(&mut r, vec![vec![click(100)], vec![("task", json!({"name": "点来点去"})), click(200)], vec![("done", json!({}))]], vec![vec![click(300)]]).await;
     r.hear("点一下左边", 0.9, 0.9);
+    r.a.task.silence_looks = SILENCE_LOOKS;
     r.until("the first step", |r| r.a.task.acts() == 1 && r.asked() == Some("next step")).await;
     r.hear("，再点右边", 0.9, 0.9);
+    r.a.task.silence_looks = SILENCE_LOOKS;
     corrected(&mut r);
     assert!(r.a.tails.len() == 1 && r.a.flights.values().filter(|f| !f.quick).count() == 1, "the old answer is read to its end, and the new question does not wait for that");
+    abandoned_answer_first(&mut r).await;
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
     assert_eq!(did, ["click(300, 100)"], "nothing of the answer that was given up");
     // the one beside it was told everything, with a sharp picture

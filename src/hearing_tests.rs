@@ -46,6 +46,37 @@ fn where_it_is_asked() {
     assert_eq!(places("https://x.com/v1?api_key=1", "m"), Err(BadAddress::Secret));
 }
 
+#[test]
+fn manual_protocols_are_resolved_without_probing_or_changing_the_selection() {
+    assert_eq!(configured("https://speech.example/v1", "asr", "auto").unwrap(), None);
+    let native = configured("https://api.deepseek.com", "asr", "form").unwrap().unwrap();
+    assert_eq!((native.way, native.address.as_str(), native.ms), (Way::Form, "https://api.deepseek.com/v1/tools/asr", 0));
+    assert_eq!(configured("https://speech.example/v1", "asr", "form").unwrap().unwrap().address, "https://speech.example/v1/audio/transcriptions");
+    assert_eq!(configured("https://speech.example/v1", "asr", "asked").unwrap().unwrap().address, "https://speech.example/v1/chat/completions");
+    assert!(configured("https://speech.example/v1/chat/completions", "asr", "form").is_err());
+    let open = Open { way: Way::AliLine, address: "wss://speech.example/realtime?region=cn&model=old".into(), model: "model & new".into() };
+    let request = open.request(None).unwrap();
+    let url = reqwest::Url::parse(&request.uri().to_string()).unwrap();
+    assert!(url.query_pairs().any(|(k, v)| k == "model" && v == "model & new"));
+    assert!(url.query_pairs().any(|(k, v)| k == "region" && v == "cn"));
+    assert_eq!(url.query_pairs().filter(|(k, _)| k == "model").count(), 1);
+}
+
+#[tokio::test]
+async fn native_asr_forms_omit_the_model_and_busy_probe_attempts_are_not_retried() {
+    let (url, asked) = service(|_| says(200, json!({"text":"请帮我打开记事本"}))).await;
+    let http = crate::vision::client().unwrap();
+    ask(&http, Way::Form, &format!("{url}/v1/tools/asr"), "asr", None, &hi().sound).await.unwrap();
+    let sent = asked.lock().unwrap();
+    assert!(!sent[0].body.as_str().unwrap().contains("name=\"model\""));
+    drop(sent);
+    for status in [429,503] {
+        let (r, requests) = went("/v1", "asr", move |_| says(status, json!({"error":"busy"}))).await;
+        assert_eq!(r.unwrap_err(), Refusal::Busy);
+        assert_eq!(requests.len(), 1, "a busy service is not asked again through another ASR format");
+    }
+}
+
 #[tokio::test]
 async fn a_form_a_message_or_a_request() {
     let text = json!({"text": " 请帮我打开记事本。 "});

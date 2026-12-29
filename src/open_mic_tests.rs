@@ -188,6 +188,36 @@ async fn with_another_model_at_work_what_was_said_was_said_to_us() {
 }
 
 #[tokio::test]
+async fn only_an_unambiguous_whole_app_request_skips_the_relay() {
+    let installed = ["Trace Lab 58", "Windmill", "WINDMILL", "阅读助手"];
+    for (n, (words, more, name)) in [
+        ("打开 Trace Lab 58。", false, Some("Trace Lab 58")),
+        ("请切换到阅读助手", false, Some("阅读助手")),
+        ("Open Windmill", false, None),           // ambiguous
+        ("打开 Trace", false, None),             // a prefix
+        ("打开 Trace Lab 58", true, None),       // unfinished
+        ("打开阅读助手帮我查一下日历", false, None),
+        ("打开阅读助手，然后切换到 Trace Lab 58", false, None),
+        ("先别打开阅读助手", false, None),
+        ("打开不存在的程序", false, None),
+    ].into_iter().enumerate() {
+        let mut r = open_for(&format!("unique-installed-{n}"), Api::Custom);
+        r.a.cfg.model.quick = false;
+        r.a.set_programs(installed.map(str::to_owned).to_vec());
+        r.said(words, 900, more);
+        if let Some(name) = name {
+            assert_eq!(r.presses(), [format!("open_app({name:?})")], "{words}");
+            assert!(r.asked_now().is_empty(), "a complete local match has no model question");
+            r.hands_done(true);
+            assert!(r.a.task.finished.is_some());
+        } else {
+            assert!(r.presses().is_empty(), "must not choose a program locally: {words}");
+            assert!(!r.asked_now().is_empty(), "the normal model still receives: {words}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_plan_comes_first_where_one_is_needed() {
     let hard = |r: &mut Rig, hard| {
         let (task, steps) = (r.a.task.id, r.a.task.steps.len());
@@ -539,6 +569,7 @@ async fn listened(name: &str, sound: Vec<Vec<i16>>, reply: impl Fn(usize, f64) -
     let ((tx, rx), all) = (mpsc::unbounded_channel(), Arc::new(std::sync::Mutex::new(vec![])));
     let seen = all.clone();
     let t = tokio::spawn(open_mic::listen(by, rx, voice::Gate::default(), r.a.ledger.clone(), r.a.log.clone(), move |e| {
+        if matches!(e, ListenEv::SpeechStarted { .. }) { return; }
         seen.lock().unwrap().push(match e {
             ListenEv::Up { .. } => "up".into(),
             ListenEv::Coming(c) => format!("coming {c}"),
@@ -547,11 +578,12 @@ async fn listened(name: &str, sound: Vec<Vec<i16>>, reply: impl Fn(usize, f64) -
                 format!("{text} {more}")
             }
             ListenEv::Warn(e) => format!("warn {}", e.contains("400")),
+            ListenEv::TranscriptionFailed(e) => format!("asr failed {}", e.contains("400")),
             _ => "?".into(),
         })
     }));
     for part in sound {
-        part.chunks_exact(audio::CHUNK).for_each(|c| tx.send(c.to_vec()).unwrap());
+        for chunk in part.chunks_exact(audio::CHUNK) { if tx.send(chunk.to_vec()).is_err() { break; } }
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     drop(tx);
@@ -584,12 +616,12 @@ async fn words_come_in_order_and_silence_sends_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn noise_and_failures_hold_nobody_up() {
+async fn empty_transcripts_continue_but_service_failures_stop_new_uploads() {
     let one = || [noise(0.4, 60), service::speech(0.5), noise(0.6, 60)].concat();
     // what turned out to be no words is no reason to wait the next time
     let (all, _) = listened("listen-noise", vec![one(), one(), one(), one()], |n, _| (200, if n < 2 { "。" } else { "好" })).await;
     assert_eq!(all.join(", "), "up, coming true, coming false, 好 false, coming true, 好 false");
-    // and it is told once that the service fails, not every time
-    let (all, _) = listened("listen-fails", vec![one(), one(), one(), one()], |n, _| if n == 2 { (200, "好") } else { (400, "") }).await;
-    assert_eq!(all.iter().filter(|e| *e == "warn true").count(), 2, "{all:?}");
+    let (all, sent) = listened("listen-fails", vec![one(), one(), one(), one()], |_, _| (400, "")).await;
+    assert_eq!(all.iter().filter(|e| *e == "asr failed true").count(), 1, "{all:?}");
+    assert_eq!(sent, 1, "later background sounds do not retry a failed service");
 }

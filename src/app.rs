@@ -72,6 +72,8 @@ impl Switch {
 }
 
 pub struct App {
+    local_speech: Option<String>,
+    pending: AtomicBool,
     pub ball: Ball,
     /// Shared by the ball, which knows where its buttons are, and the mouse hook.
     pub buttons: StopButton,
@@ -145,7 +147,23 @@ impl App {
     /// A task is going on. Then the ball is there, whatever the user has chosen.
     pub fn busy(&self) -> bool {
         let f = self.face.lock().unwrap();
-        f.question.is_some() || f.bar.as_ref().is_some_and(|b| b.stop)
+        f.question.is_some() || f.suspended != 0 || f.voice_error.is_some() && f.pending_task || f.bar.as_ref().is_some_and(|b| b.stop)
+    }
+
+    pub fn speech_status(&self) -> serde_json::Value {
+        let f = self.face.lock().unwrap();
+        serde_json::json!({"paused":!f.open, "user_paused":f.paused, "voice_error":f.voice_error,
+            "pending":self.pending.load(Ordering::Acquire),"local_override":self.local_speech.is_some(),
+            "suspended":f.suspended, "resume_name":f.resume_name})
+    }
+
+    pub fn resume_saved(&self) { self.send(Ev::ResumeSaved); }
+    pub fn clear_saved(&self) { self.send(Ev::ClearSaved); }
+    pub fn resume_listening(&self) { self.pause(false); }
+
+    fn speech_fault(&self) -> bool {
+        let f = self.face.lock().unwrap();
+        f.voice_error.is_some()
     }
 
     pub fn tray_is(&self, window: isize) {
@@ -164,6 +182,9 @@ impl App {
         if let Front::Face(new) = &f {
             let old = std::mem::replace(&mut *self.face.lock().unwrap(), new.clone());
             self.off.told(&old, new);
+            if old.open != new.open || old.voice_error != new.voice_error || old.paused != new.paused || old.suspended != new.suspended || old.resume_name != new.resume_name {
+                settings_window::refresh_speech();
+            }
             if old.open != new.open {
                 self.refresh_tray();
             }
@@ -273,6 +294,7 @@ impl App {
                 Some(Cure::Web(what)) => settings_window::show(what),
                 _ => self.send(Ev::Guard(GuardEv::Again)),
             },
+            Wish::Press(Press::Mend) if self.speech_fault() => self.settings("hear"),
             Wish::Press(Press::Mend) => self.pause(false),
             Wish::Press(Press::Hide) => self.dismiss(),
             Wish::Press(_) => {}
@@ -303,6 +325,7 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         *app.read.lock().unwrap() = read_text(&home.settings())?;
         let mut cfg = Config::load(&home.settings(), None, None)?.beside(&home.0);
         accounts::fit(&mut cfg);
+        if let Some(id) = &app.local_speech { cfg.use_local_speech(id)?; }
         ui::speak(cfg.lang());
         home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
         let prompts = home.prompts(&cfg.provider.name, cfg.provider.api)?;
@@ -312,6 +335,7 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         Ok(x) => x,
         Err(e) => return End::Failed(format!("{e:#}")),
     };
+    if app.pending.swap(false, Ordering::AcqRel) { settings_window::refresh_speech(); }
     let args = Args { rest: app.off.args() };
     let run = AssertUnwindSafe(crate::run(cfg, prompts, args, Some(app.clone()))).catch_unwind();
     tokio::pin!(run);
@@ -328,6 +352,10 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
                 None | Some(Order::Quit) => break End::Quit,
                 Some(Order::Changed { now }) => {
                     (again, at_once) = (true, at_once | now);
+                    if !at_once && app.busy() {
+                        app.pending.store(true, Ordering::Release);
+                        settings_window::refresh_speech();
+                    }
                     tick.reset();
                 }
                 Some(Order::Wish(w)) => app.wish(w),
@@ -418,7 +446,7 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
 }
 
 /// The whole program, until the user leaves it. `guide`: with the first steps, even if they have been done before.
-pub fn start(guide: bool) -> Result<()> {
+pub fn start(guide: bool, local_speech: Option<String>) -> Result<()> {
     // the handle is never closed, so the name is taken as long as we are there
     let only = unsafe { CreateMutexW(None, false, w!("Local\\SayHand")) }.context("CreateMutexW");
     if only.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -434,6 +462,8 @@ pub fn start(guide: bool) -> Result<()> {
     let (buttons, wishes) = (StopButton::default(), orders.clone());
     let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
     let app = Arc::new(App {
+        local_speech,
+        pending: AtomicBool::new(false),
         ball,
         buttons,
         folder: home.0,

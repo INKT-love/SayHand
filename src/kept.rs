@@ -7,7 +7,7 @@
 //! have stopped talking, and not only at the end. Until then what is to be written lies on the disk, see `memory.rs`.
 use super::*;
 use crate::afterwards::{self, Over};
-use crate::config::Lang;
+use crate::config::{Api, Lang};
 use crate::memory::{self, HIDDEN, MOST, Memory, Unwritten, Words, hide};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta};
 use std::cell::Cell;
@@ -31,6 +31,8 @@ const NOTE: usize = 40;
 
 pub(super) struct Kept {
     memory: Option<Memory>,
+    /// Never hand a new relay a backlog written for a different service.
+    relay_queue: Arc<Mutex<HashSet<PathBuf>>>,
     preferences: Arc<str>,
     /// The file they were read from, as it was then.
     stamp: Option<(SystemTime, u64)>,
@@ -52,7 +54,7 @@ impl Kept {
             m.drop_old(Local::now().date_naive());
             cleared = m.cleared();
         }
-        Self { memory, preferences: "".into(), stamp: None, cleared, wish: Cell::new(None), done: Cell::new((0, 0)), busy: Default::default(), leaving: false }
+        Self { memory, relay_queue: Default::default(), preferences: "".into(), stamp: None, cleared, wish: Cell::new(None), done: Cell::new((0, 0)), busy: Default::default(), leaving: false }
     }
 
     /// Something is being written, or will be in a moment.
@@ -90,6 +92,7 @@ fn end(s: &str, n: usize) -> String {
 /// Writes in the background what is still unwritten.
 struct Clerk {
     memory: Memory,
+    relay_queue: Option<Arc<Mutex<HashSet<PathBuf>>>>,
     vision: Arc<Vision>,
     ledger: Ledger,
     log: Log,
@@ -105,12 +108,17 @@ impl Clerk {
         loop {
             let next = {
                 let mut busy = self.busy.lock().unwrap();
-                let next = self.memory.unwritten().into_iter().find(|(p, u)| matches!(u, Unwritten::Task(_)) == tasks && !vain.contains(p) && vain.len() < VAIN);
+                let next = self.memory.unwritten().into_iter().find(|(p, u)| {
+                    matches!(u, Unwritten::Task(_)) == tasks && !vain.contains(p) && vain.len() < VAIN
+                        && (matches!(u, Unwritten::Task(t) if t.summary.is_some())
+                            || self.relay_queue.as_ref().is_none_or(|pending| pending.lock().unwrap().contains(p)))
+                });
                 // whoever has something new sees either that somebody is at it, who will look again, or that nobody is
                 busy[tasks as usize] = next.is_some();
                 next
             };
             let Some((path, what)) = next else { return };
+            if let Some(queued) = &self.relay_queue { queued.lock().unwrap().remove(&path); }
             let written = match what {
                 Unwritten::Words(w) => self.words(&path, w).await,
                 Unwritten::Task(t) => self.task(&path, t).await,
@@ -134,8 +142,14 @@ impl Clerk {
         };
         let mut error = String::new();
         for again in [false, true] {
+            if again && self.relay_queue.is_some() { break; }
             let Some(hold) = self.hold() else { return false };
             let (was, t0) = (self.memory.preferences(), Instant::now());
+            // Only an explicit task can authorize a custom request. Do not
+            // re-submit an uncertain preference update on the next launch.
+            let relay = self.relay_queue.is_some();
+            let cleared = self.memory.cleared();
+            if relay && !self.memory.take(path) { return true; }
             let change = self.vision.wishes(&was, &w.before, &w.words, hold).await;
             let mut out = json!({"ms": t0.elapsed().as_millis() as u64, "again": again, "noticed": w.noticed});
             // the numbers belong to the lines as they were
@@ -149,7 +163,8 @@ impl Clerk {
                     continue;
                 }
             };
-            if !self.memory.take(path) {
+            let current = if relay { self.memory.cleared() == cleared } else { self.memory.take(path) };
+            if !current {
                 return true;
             }
             (out["added"], out["removed"]) = (self.log.private(&new.join("\n")), self.log.private(&gone.join("\n")));
@@ -189,24 +204,33 @@ impl Clerk {
 
     /// What came of it all, in one sentence, if anybody may ever ask about it.
     async fn task(&self, path: &Path, t: Over) -> bool {
-        let Some(hold) = self.hold() else { return false };
         let t0 = Instant::now();
-        let note = self.vision.note(&t, hold).await;
-        let mut out = json!({"ms": t0.elapsed().as_millis() as u64, "steps": t.steps.len()});
-        let written = note.is_ok();
-        match note {
-            // cleared in the meantime, or somebody else was faster
-            Ok(_) if !self.memory.take(path) => {}
-            Ok(None) => out["note"] = json!(null),
-            Ok(Some(text)) => {
+        let cached = t.summary.is_some();
+        let note = match &t.summary {
+            Some(note) => Ok(Some(note.clone())),
+            None => {
+                let Some(hold) = self.hold() else { return false };
+                self.vision.note(&t, hold).await
+            }
+        };
+        let mut out = json!({"ms": t0.elapsed().as_millis() as u64, "steps": t.steps.len(), "local": cached});
+        let written = match note {
+            Ok(None) => { self.memory.take(path); true }
+            Err(e) if self.relay_queue.is_none() => { out["error"] = json!(e); false }
+            result => {
+                let text = match result {
+                    Ok(Some(text)) => text,
+                    Err(e) => { out["error"] = json!(e); t.local_summary() }
+                    Ok(None) => unreachable!(),
+                };
                 out["note"] = self.log.private(&text);
-                if let Err(e) = self.memory.record(&t, &text) {
+                if let Err(e) = self.memory.save_summary(path, &t, &text) {
                     say!("！使用记录未写入：{e:#}");
                     out["error"] = json!(format!("{e:#}"));
-                }
+                    false
+                } else { true }
             }
-            Err(e) => out["error"] = json!(e),
-        }
+        };
         self.log.ev("note", out);
         written
     }
@@ -285,9 +309,14 @@ impl Agent {
         self.write_up();
     }
 
+    fn local_records(&self) -> bool {
+        self.cfg.provider.api == Api::Custom && !self.cfg.memory.relay_summaries
+    }
+
     /// The words of this task that nobody has looked at yet, as far as this.
     fn hand_on(&self, t: &Task, to: usize) {
         let noticed = self.kept.wish.get() == Some(t.id);
+        if !noticed && self.local_records() { return; }
         if noticed {
             self.kept.wish.set(None);
         }
@@ -305,9 +334,15 @@ impl Agent {
     }
 
     fn put(&self, m: &Memory, u: Unwritten) {
-        if let Err(e) = m.put(&u) {
-            say!("！使用记录未写入：{e:#}");
-            self.log.ev("record_failed", json!({"error": format!("{e:#}")}));
+        match m.put(&u) {
+            Ok(path) if self.cfg.provider.api == Api::Custom && !matches!(&u, Unwritten::Task(t) if t.summary.is_some()) => {
+                self.kept.relay_queue.lock().unwrap().insert(path);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                say!("！使用记录未写入：{e:#}");
+                self.log.ev("record_failed", json!({"error": format!("{e:#}")}));
+            }
         }
     }
 
@@ -318,7 +353,8 @@ impl Agent {
             if std::mem::replace(&mut self.kept.busy.lock().unwrap()[tasks as usize], true) {
                 continue;
             }
-            let clerk = Clerk { memory: m.clone(), vision: self.vision.clone(), ledger: self.ledger.clone(), log: self.log.clone(), lang: self.cfg.lang(), busy: self.kept.busy.clone() };
+            let relay_queue = (self.cfg.provider.api == Api::Custom).then(|| self.kept.relay_queue.clone());
+            let clerk = Clerk { memory: m.clone(), relay_queue, vision: self.vision.clone(), ledger: self.ledger.clone(), log: self.log.clone(), lang: self.cfg.lang(), busy: self.kept.busy.clone() };
             tokio::spawn(clerk.work(tasks));
         }
     }
@@ -339,7 +375,14 @@ impl Agent {
             let done = steps.iter().filter(|s| !s.mark && s.result.starts_with(DONE));
             let acts = done.flat_map(|s| s.acts.iter().filter_map(|a| afterwards::step(a, s.what.as_deref()))).collect();
             let texts = steps.iter().filter(|s| ["take_note(", "reply("].iter().any(|k| s.text.starts_with(k))).filter_map(|s| s.words.clone()).collect();
-            self.put(m, Unwritten::Task(Over::new(from, to, t.called.as_deref(), said, acts, texts, ending)));
+            let mut entry = Over::new(from, to, t.called.as_deref(), said, acts, texts, ending);
+            if self.local_records() {
+                entry.summary = Some(entry.local_summary());
+                entry.said.clear();
+                entry.steps.clear();
+                entry.texts.clear();
+            }
+            self.put(m, Unwritten::Task(entry));
         }
         self.write_up();
     }

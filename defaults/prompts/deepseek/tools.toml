@@ -2,6 +2,7 @@
 
 # input, as steps of act
 act = "用鼠标和键盘操作电脑：一步，或者好几步按顺序做，中间不再看屏幕。现在看得准的几步写在一次里。steps 里每一步以 do 开头，do 只有这几种：click、double_click、right_click、move、drag、hold、release、scroll、type_text、hotkey、open_app、pause、wait、task、take_note。"
+act_erase = "擦掉一个标注，id=all 表示全部。写在 act 最前面，接着写明确的下一步。"
 act_film = "还有 watch。"   # added with [model] film
 click = "左键点一下截图上的 (x, y)。原点在左上角。"
 target = "要点的是什么、长什么样、在哪一块或挨着什么，比如：顶上工具栏里的保存图标，软盘样子。"

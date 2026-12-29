@@ -11,11 +11,11 @@
 use crate::auth::Auth;
 use crate::config::Provider;
 use crate::log::Log;
-use crate::wire::{Manner, Service};
+use crate::wire::{Format, Manner, RequestInfo, Service, Transfer};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -36,6 +36,65 @@ const NO_LIFE: Duration = Duration::from_secs(40);
 const STUCK: Duration = Duration::from_secs(2);
 /// So many answers can still be gone on from, where all that was said is kept here.
 const KEPT: usize = 16;
+const HISTORY_SOFT_BYTES: usize = 4 << 20;
+const HISTORY_HARD_BYTES: usize = 8 << 20;
+const HISTORY_MAX_ITEMS: usize = 256;
+const HISTORY_CACHE_BYTES: usize = 24 << 20;
+
+/// Only constructed locally, before a request is submitted. A provider's error text cannot request a rebuild.
+#[derive(Debug)]
+pub struct HistoryRebuild {
+    pub history_items: usize,
+    pub history_bytes: usize,
+    pub request_bytes: usize,
+}
+
+impl std::fmt::Display for HistoryRebuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("本地历史超过重放预算，需要重建上下文；本次请求未发送") }
+}
+impl std::error::Error for HistoryRebuild {}
+
+fn image(part: &Value) -> bool {
+    matches!(part["type"].as_str(),Some("input_image"|"image_url"|"image"))
+        || ["inlineData","fileData"].into_iter().any(|name|part[name]["mimeType"].as_str().is_some_and(|mime|mime.starts_with("image/")))
+}
+
+fn image_message(item: &Value) -> bool {
+    item["role"] == "user" && ["content","parts"].into_iter().any(|name| item[name].as_array().is_some_and(|parts|parts.iter().any(image)))
+}
+
+/// Never delete calls, results, signed model parts, the first image-bearing turn, or the most recent image-bearing turn.
+fn bounded_history(history: Vec<Arc<str>>) -> Result<(Vec<Arc<str>>,usize,usize)> {
+    let bytes=history.iter().map(|item|item.len()).sum::<usize>();
+    if history.len()>HISTORY_MAX_ITEMS {
+        return Err(anyhow::Error::new(HistoryRebuild { history_items:history.len(),history_bytes:bytes,request_bytes:0 }));
+    }
+    if bytes<=HISTORY_SOFT_BYTES { return Ok((history,0,0)); }
+    let mut items:Vec<Value>=history.iter().map(|item|serde_json::from_str(item)).collect::<std::result::Result<_,_>>()?;
+    let bearing:Vec<usize>=items.iter().enumerate().filter_map(|(i,item)|image_message(item).then_some(i)).collect();
+    let (first,last)=(bearing.first().copied(),bearing.last().copied());
+    let (mut removed,mut removed_bytes,mut current)=(0,0,bytes);
+    for (i,item) in items.iter_mut().enumerate() {
+        if current<=HISTORY_SOFT_BYTES { break; }
+        if first==Some(i) || last==Some(i) || !image_message(item) { continue; }
+        let before=history[i].len();
+        for name in ["content","parts"] {
+            if let Some(parts)=item.get_mut(name).and_then(Value::as_array_mut) {
+                for part in parts.iter_mut().filter(|part|image(part)) {
+                    removed+=1;
+                    removed_bytes+=part.to_string().len();
+                    *part=if name=="parts" { json!({"text":"[Earlier screenshot omitted; use the current screenshot.]"}) }
+                        else { json!({"type":if part["type"]=="input_image" { "input_text" } else { "text" },"text":"[Earlier screenshot omitted; use the current screenshot.]"}) };
+                }
+            }
+        }
+        current=current.saturating_sub(before).saturating_add(item.to_string().len());
+    }
+    if current>HISTORY_HARD_BYTES {
+        return Err(anyhow::Error::new(HistoryRebuild { history_items:items.len(),history_bytes:current,request_bytes:0 }));
+    }
+    Ok((items.into_iter().map(|item|Arc::<str>::from(item.to_string())).collect(),removed,removed_bytes))
+}
 
 /// A part of a message with this field goes along once, and is not told again with the rest of the conversation. Nobody else knows the field.
 pub const ONCE: &str = "once";
@@ -46,16 +105,24 @@ pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, bod
 }
 
 async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
+    post_to_measured(http,strict,to,auth,body,None).await
+}
+
+async fn post_to_measured(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes, mut transfer: Option<&mut Transfer>) -> reqwest::Result<reqwest::Response> {
     let send = |url: String| http.post(url).header(AUTHORIZATION, auth.clone()).header(CONTENT_TYPE, "application/json").body(body.clone()).send();
     let usual = to.at("responses");
-    let Some(strict) = strict else { return send(usual).await };
-    let r = send(strict).await?;
-    // it is gone, or does not like how the functions are described; whatever else is wrong would be wrong at the other one as well
-    if !matches!(r.status().as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
-        return Ok(r);
+    let fallback=strict.is_some();
+    if let Some(strict)=strict {
+        if let Some(trace)=transfer.as_deref_mut() { trace.sending(body.len()); }
+        let r = send(strict).await?;
+        if let Some(trace)=transfer.as_deref_mut() { trace.headers(&r); }
+        // it is gone, or does not like how the functions are described; whatever else is wrong would be wrong at the other one as well
+        if !matches!(r.status().as_u16(), 400 | 404 | 405 | 410 | 422 | 501) { return Ok(r); }
     }
+    if let Some(trace)=transfer.as_deref_mut() { trace.sending(body.len()); }
     let r = send(usual).await?;
-    if r.status().is_success() {
+    if let Some(trace)=transfer.as_deref_mut() { trace.headers(&r); }
+    if fallback && r.status().is_success() {
         to.loose.store(true, Ordering::Relaxed);
     }
     Ok(r)
@@ -96,6 +163,15 @@ fn in_its_words(m: &Manner, body: &Value, said: &str) -> Bytes {
     format!("{{\"{}\":[{rules}{between}{said}],{}", m.format.field(), &head[1..]).into()
 }
 
+/// The budget check already wrote the first packet. Reuse it only for that exact manner; a changed capability needs a new packet.
+fn prepared_question(manner: Manner, packet: Bytes, mut write: impl FnMut(&Manner) -> Bytes) -> impl FnMut(&Manner) -> Bytes {
+    let mut prepared=Some(packet);
+    move |current| match prepared.take() {
+        Some(packet) if current==&manner=>packet,
+        _=>write(current),
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Counts the connections: what was said on an earlier one is gone.
@@ -113,6 +189,12 @@ struct State {
     /// What was said up to each of the last answers and with it, where the other side does not remember it: every piece as it is sent.
     /// Conversations that share a beginning share the pieces, for the pictures in them are large.
     told: VecDeque<(String, Vec<Arc<str>>)>,
+    rebuild: VecDeque<(String,usize,usize)>,
+}
+
+fn cache_bytes(told: &VecDeque<(String,Vec<Arc<str>>)>) -> usize {
+    let mut seen=HashSet::new();
+    told.iter().flat_map(|(_,items)|items).filter(|item|seen.insert(Arc::as_ptr(item) as *const () as usize)).map(|item|item.len()).sum()
 }
 
 #[derive(Clone)]
@@ -302,6 +384,7 @@ impl Line {
             if self.http.is_some() {
                 s.number += 1;
                 s.told.clear();
+                s.rebuild.clear();
             }
         }
     }
@@ -328,7 +411,9 @@ impl Line {
     }
 
     /// One request with all that was said before it.
-    fn tell_all(&self, (http, to): &(reqwest::Client, Provider), number: u64, mut body: Value) -> Result<Answer> {
+    fn tell_all(&self, (http, to): &(reqwest::Client, Provider), number: u64, mut body: Value, request_id:u64) -> Result<Answer> {
+        let log=self.log.clone();
+        let mut transfer=Transfer::new(RequestInfo { id:request_id,..Default::default() }).reporting(move |stats| log.ev("transport",stats));
         let (tx, events) = mpsc::unbounded_channel();
         let b = body.as_object_mut().context("请求格式错误")?;
         let (from, new) = (b.remove("previous_response_id"), b.remove("input"));
@@ -339,11 +424,31 @@ impl Line {
             }
             s.turn += 1;
             let before = match from.as_ref().and_then(Value::as_str) {
-                Some(id) => s.told.iter().find(|t| t.0 == id).context("之前的对话已失效")?.1.clone(),
+                Some(id) => {
+                    if let Some((_,items,bytes))=s.rebuild.iter().find(|item|item.0==id) {
+                        transfer.details(RequestInfo { id:request_id,history_items:*items,history_bytes:*bytes,..Default::default() });
+                        transfer.finish("history_rebuild",false);
+                        return Err(anyhow::Error::new(HistoryRebuild { history_items:*items,history_bytes:*bytes,request_bytes:0 }));
+                    }
+                    s.told.iter().find(|t| t.0 == id).context("之前的对话已失效")?.1.clone()
+                }
                 None => vec![],
             };
             (before, format!("lane-{}", s.turn))
         };
+        let (before,removed_images,removed_image_bytes)=match bounded_history(said) {
+            Ok(bounded)=>bounded,
+            Err(error)=>{
+                if let Some(rebuild)=error.downcast_ref::<HistoryRebuild>() {
+                    transfer.details(RequestInfo { id:request_id,history_items:rebuild.history_items,history_bytes:rebuild.history_bytes,..Default::default() });
+                    transfer.finish("history_rebuild",false);
+                }
+                return Err(error);
+            }
+        };
+        said=before;
+        let history_items=said.len();
+        let history_bytes=said.iter().map(|item|item.len()).sum();
         let manner = self.service.as_ref().map(|s| s.manner());
         let written = |as_: fn(&mut Value)| -> Vec<Arc<str>> {
             let mut all: Vec<Value> = new.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
@@ -355,20 +460,35 @@ impl Line {
             all.into_iter().map(|i| i.to_string().into()).collect()
         };
         // the pictures are put into the request as they are, not read and written again each time
-        let whole = said.iter().cloned().chain(written(as_sent)).collect::<Vec<_>>().join(",");
+        let input=written(as_sent);
+        let input_items=input.len();
+        let input_bytes=input.iter().map(|item|item.len()).sum();
+        let whole = said.iter().cloned().chain(input).collect::<Vec<_>>().join(",");
+        let packet=match &manner { Some(m)=>in_its_words(m,&body,&whole),None=>format!("{{\"input\":[{whole}],{}",&body.to_string()[1..]).into() };
+        let bytes=packet.len();
+        transfer.details(RequestInfo { id:request_id,history_items,history_bytes,input_items,input_bytes,removed_images,removed_image_bytes });
+        if bytes>HISTORY_HARD_BYTES || history_items+input_items>HISTORY_MAX_ITEMS {
+            let rebuild=HistoryRebuild { history_items:history_items+input_items,history_bytes,request_bytes:bytes };
+            transfer.prepared(rebuild.request_bytes);
+            transfer.finish("history_rebuild",false);
+            return Err(anyhow::Error::new(rebuild));
+        }
+        transfer.prepared(bytes);
         said.extend(written(as_kept));
         let (http, to, me) = (http.clone(), to.clone(), self.clone());
         if let Some(service) = self.service.clone() {
+            let question=prepared_question(manner.expect("service manner"),packet,move |m| in_its_words(m,&body,&whole));
             tokio::spawn(async move {
                 let went = async {
                     let auth = me.auth.header().await?;
-                    let mut answer = service.ask(&http, Some(&auth), |m| in_its_words(m, &body, &whole)).await?;
+                    let mut answer = service.ask_traced(&http, Some(&auth), question, transfer).await?;
                     while let Some(v) = answer.next().await? {
                         if v["type"] == "response.completed" {
                             me.keep(number, &v["response"]["id"], service.manner().kept(&v["response"]["kept"]), std::mem::take(&mut said));
                         }
                         // nobody waits for it any more: that also ends the request
-                        if tx.send(v).is_err() {
+                        let terminal=last(v["type"].as_str().unwrap_or(""));
+                        if tx.send(v).is_err() || terminal {
                             break;
                         }
                     }
@@ -380,28 +500,25 @@ impl Line {
             });
             return Ok(Answer { lane, events });
         }
-        let whole = format!("{{\"input\":[{whole}],{}", &body.to_string()[1..]);
+        let whole=packet;
         tokio::spawn(async move {
             let went = async {
-                let r = post(&http, &to, &me.auth.header().await?, whole.into()).await?;
+                let r = match post_to_measured(&http,to.strict(),&to,&me.auth.header().await?,whole.into(),Some(&mut transfer)).await {
+                    Ok(response)=>response,
+                    Err(error)=>{ transfer.finish("transport_error",true); return Err(error.into()); }
+                };
                 if !r.status().is_success() {
+                    transfer.finish("http_rejected",false);
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
-                        let Some(v) = crate::vision::sse_json(&line) else { continue };
-                        if v["type"] == "response.completed" {
-                            let r = &v["response"];
-                            me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said));
-                        }
-                        // nobody waits for it any more: that also ends the request
-                        if tx.send(v).is_err() {
-                            return Ok(());
-                        }
+                let mut answer=crate::wire::Answering::new(r,Format::Responses).with_transfer(Some(transfer));
+                while let Some(v)=answer.next().await? {
+                    if v["type"]=="response.completed" {
+                        let r=&v["response"];
+                        me.keep(number,&r["id"],r["kept"].as_array().cloned().unwrap_or_default(),std::mem::take(&mut said));
                     }
+                    let terminal=last(v["type"].as_str().unwrap_or(""));
+                    if tx.send(v).is_err() || terminal { return Ok(()); }
                 }
                 anyhow::Ok(())
             };
@@ -417,19 +534,31 @@ impl Line {
     fn keep(&self, number: u64, id: &Value, answer: Vec<Value>, mut said: Vec<Arc<str>>) {
         let Some(id) = id.as_str() else { return };
         said.extend(answer.into_iter().map(|i| i.to_string().into()));
+        let count=said.len();
+        let bytes=said.iter().map(|item|item.len()).sum();
         let mut s = self.state.lock().unwrap();
         if s.number == number {
+            if count>HISTORY_MAX_ITEMS || bytes>HISTORY_HARD_BYTES {
+                s.rebuild.push_back((id.into(),count,bytes));
+                if s.rebuild.len()>KEPT { s.rebuild.pop_front(); }
+                return;
+            }
             s.told.push_back((id.into(), said));
-            if s.told.len() > KEPT {
+            while s.told.len() > KEPT || s.told.len()>1 && cache_bytes(&s.told)>HISTORY_CACHE_BYTES {
                 s.told.pop_front();
             }
         }
     }
 
     /// Ask on the connection with this number. `not`: the lane of the answer it goes on from, which other questions may still need.
-    pub fn ask(&self, number: u64, mut body: Value, not: Option<&str>) -> Result<Answer> {
+    pub fn ask(&self, number: u64, body: Value, not: Option<&str>) -> Result<Answer> {
+        self.ask_with_id(number,body,not,0)
+    }
+
+    /// `request_id` is the local agent request ID, never a field submitted to the service.
+    pub fn ask_with_id(&self, number:u64, mut body:Value, not:Option<&str>, request_id:u64) -> Result<Answer> {
         if let Some(http) = &self.http {
-            return self.tell_all(http, number, body);
+            return self.tell_all(http, number, body,request_id);
         }
         let mut s = self.state.lock().unwrap();
         let out = s.out.clone().filter(|_| s.number == number).context("长连接已断开")?;
@@ -467,6 +596,138 @@ impl Line {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_replay_serializes_once_until_its_manner_changes() {
+        use std::cell::Cell;
+        for format in [Format::Responses,Format::Chat,Format::Messages,Format::GenerateContent] {
+            let manner=Manner::new(format);
+            let body=json!({"model":"synthetic-model","reasoning":{"effort":"low"}});
+            let history=json!({"role":"user","content":"x".repeat(2<<20)}).to_string();
+            let writes=Cell::new(0);
+            let mut write=|m:&Manner| {
+                writes.set(writes.get()+1);
+                in_its_words(m,&body,&history)
+            };
+            let packet=write(&manner);
+            let pointer=packet.as_ptr();
+            let mut question=prepared_question(manner.clone(),packet,&mut write);
+            let reused=question(&manner);
+            assert_eq!(reused.as_ptr(),pointer,"the checked allocation is transferred directly");
+            assert_eq!(writes.get(),1,"the usual request serializes its packet only once");
+            let mut changed=manner.clone();
+            changed.max_output_tokens=Some(7);
+            let rebuilt=question(&changed);
+            assert_eq!(writes.get(),2,"a capability fallback writes exactly one new packet");
+            assert_eq!(rebuilt,in_its_words(&changed,&body,&history));
+            assert_ne!(rebuilt,reused,"changed parameters are not replaced by the prechecked packet");
+            drop(question);
+
+            let packet=write(&manner);
+            let mut question=prepared_question(manner.clone(),packet,&mut write);
+            assert_eq!(question(&changed),in_its_words(&changed,&body,&history));
+            assert_eq!(writes.get(),4,"a concurrent manner change cannot send the prechecked stale packet");
+            assert_eq!(question(&manner),in_its_words(&manner,&body,&history));
+            assert_eq!(writes.get(),5,"a discarded packet cannot be revived on a later attempt");
+        }
+    }
+
+    fn native_picture(format:Format, marker:&str, size:usize) -> Value {
+        let data=format!("{marker}{}","A".repeat(size));
+        let part=match format {
+            Format::Responses=>json!({"type":"input_image","image_url":format!("data:image/jpeg;base64,{data}")}),
+            Format::Chat=>json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{data}")}}),
+            Format::Messages=>json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}}),
+            Format::GenerateContent=>json!({"inlineData":{"mimeType":"image/jpeg","data":data}}),
+        };
+        if format==Format::GenerateContent { json!({"role":"user","parts":[part]}) } else { json!({"role":"user","content":[part]}) }
+    }
+
+    #[test]
+    fn replay_only_compacts_older_screenshots_without_splitting_calls_results_or_signatures() {
+        for format in [Format::Responses,Format::Chat,Format::Messages,Format::GenerateContent] {
+            let signed=json!({"role":"model","parts":[{"functionCall":{"name":"act","id":"native-call","args":{"steps":[]}},"thoughtSignature":"must-stay"}]});
+            let called=json!({"type":"function_call","call_id":"c","name":"act","arguments":"{}"});
+            let result=json!({"type":"function_call_output","call_id":"c","output":"done"});
+            let items=vec![native_picture(format,"first-key-image",1_200_000),called.clone(),result.clone(),
+                native_picture(format,"older-image",1_200_000),signed.clone(),native_picture(format,"last-image",1_200_000),native_picture(format,"latest-key-image",1_200_000)];
+            let history=items.iter().map(|item|Arc::<str>::from(item.to_string())).collect();
+            let (bounded,removed,removed_bytes)=bounded_history(history).unwrap();
+            assert!(removed>0 && removed_bytes>1_000_000);
+            let bounded:Vec<Value>=bounded.iter().map(|item|serde_json::from_str(item).unwrap()).collect();
+            assert_eq!(bounded.len(),items.len(),"no turn or tool pair is deleted");
+            assert_eq!(bounded[0],items[0]);
+            assert_eq!(bounded.last(),items.last());
+            assert_eq!((&bounded[1],&bounded[2],&bounded[4]),(&called,&result,&signed));
+            assert!(!bounded[3].to_string().contains("older-image"));
+            assert!(bounded[3].to_string().contains("Earlier screenshot omitted"));
+        }
+    }
+
+    #[test]
+    fn oversized_nonvisual_replay_requires_a_typed_local_rebuild_without_submitting() {
+        let history=(0..=HISTORY_MAX_ITEMS).map(|n|Arc::<str>::from(json!({"type":"function_call_output","call_id":format!("c{n}"),"output":"done"}).to_string())).collect();
+        let error=bounded_history(history).err().unwrap();
+        assert!(error.downcast_ref::<HistoryRebuild>().is_some());
+        assert!(anyhow::anyhow!("history_rebuild_required from a provider").downcast_ref::<HistoryRebuild>().is_none());
+        let dir=std::env::temp_dir().join(format!("sayhand-local-history-budget-{}",std::process::id()));
+        let mut to=Provider::default(); to.url="http://127.0.0.1:9".into();
+        let line=Line::telling_all(to,Auth::Key(crate::key::Key::fake("synthetic")),Log::open(&dir,false).unwrap(),crate::vision::client().unwrap());
+        line.state.lock().unwrap().told.push_back(("large".into(),vec![Arc::from(json!({"role":"user","content":"x".repeat(HISTORY_HARD_BYTES+1)}).to_string())]));
+        let result=line.ask_with_id(line.number().unwrap(),json!({"model":"m","previous_response_id":"large","input":[]}),None,42);
+        assert!(result.err().unwrap().downcast_ref::<HistoryRebuild>().is_some(),"no runtime or network request is needed to reject this history");
+        assert_eq!(line.state.lock().unwrap().told.len(),1,"request validation does not destroy other branches");
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_usage_cannot_make_the_cache_or_replay_grow_without_a_bound() {
+        let dir=std::env::temp_dir().join(format!("sayhand-history-cache-bound-{}",std::process::id()));
+        let line=Line::telling_all(Provider::default(),Auth::Key(crate::key::Key::fake("synthetic")),Log::open(&dir,false).unwrap(),crate::vision::client().unwrap());
+        for n in 0..10 {
+            let item=json!({"role":"user","content":"x".repeat(3<<20)});
+            line.keep(0,&json!(format!("r{n}")),vec![item],vec![]);
+        }
+        assert!(cache_bytes(&line.state.lock().unwrap().told)<=HISTORY_CACHE_BYTES);
+        line.keep(0,&json!("unreplayable"),vec![json!({"role":"assistant","content":"x".repeat(HISTORY_HARD_BYTES+1)})],vec![]);
+        let result=line.ask_with_id(0,json!({"model":"m","previous_response_id":"unreplayable","input":[]}),None,43);
+        assert!(result.err().unwrap().downcast_ref::<HistoryRebuild>().is_some());
+        assert!(line.state.lock().unwrap().rebuild.len()<=KEPT);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_http_event_ends_its_worker_even_when_the_server_keeps_the_stream_open() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider=Provider::default(); provider.url=format!("http://{}",listener.local_addr().unwrap());
+        let serving=tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut incoming=vec![];
+            loop {
+                assert!(socket.read_buf(&mut incoming).await.unwrap()>0);
+                let Some(at)=incoming.windows(4).position(|v|v==b"\r\n\r\n") else { continue; };
+                let head=String::from_utf8_lossy(&incoming[..at]).to_lowercase();
+                let len=head.lines().find_map(|line|line.strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap();
+                if incoming.len()>=at+4+len { break; }
+            }
+            let event=format!("data:{}\n\n",json!({"type":"response.completed","response":{"id":"r","output":[],"usage":{}}}));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+            socket.write_all(format!("{:X}\r\n{event}\r\n",event.len()).as_bytes()).await.unwrap();
+            let mut end=[0u8;1];
+            let stopped=tokio::time::timeout(Duration::from_secs(3),socket.read(&mut end)).await.expect("completed worker kept waiting for EOF");
+            assert!(matches!(stopped,Ok(0)|Err(_)));
+        });
+        let dir=std::env::temp_dir().join(format!("sayhand-terminal-http-worker-{}",std::process::id()));
+        let line=Line::telling_all(provider,Auth::Key(crate::key::Key::fake("synthetic")),Log::open(&dir,false).unwrap(),crate::vision::client().unwrap());
+        let mut answer=line.ask_with_id(0,json!({"model":"m","stream":true,"input":[]}),None,44).unwrap();
+        let event=answer.events.recv().await.unwrap();
+        assert_eq!(event["type"],"response.completed");
+        assert_eq!(event["response"]["transport"]["id"],44);
+        assert!(answer.events.recv().await.is_none());
+        serving.await.unwrap();
+        let _=std::fs::remove_dir_all(dir);
+    }
 
     /// Answers every question that comes over a WebSocket by what `reply` says: events, each some milliseconds after the one before.
     /// The lane is added to them. None: the connection breaks.

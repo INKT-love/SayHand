@@ -32,6 +32,9 @@ const UNWRITTEN: &str = "unwritten";
 const WORDS_WAIT: u32 = 7;
 const DATE: &str = "%Y-%m-%d";
 
+/// A completed summary cannot come back after the user has cleared their records.
+static SUMMARIES: Mutex<()> = Mutex::new(());
+
 /// How often the records in this folder were cleared since the program started.
 static CLEARED: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
@@ -305,6 +308,7 @@ impl Memory {
 
     /// Forget everything that was done, and tell whoever is at work.
     pub fn clear(&self) -> Result<()> {
+        let _guard = SUMMARIES.lock().unwrap();
         for f in self.all_days().into_iter().map(|d| self.file(d)).chain(self.unwritten().into_iter().map(|u| u.0)) {
             // it may just have been written down
             if let Err(e) = std::fs::remove_file(&f) && e.kind() != std::io::ErrorKind::NotFound {
@@ -324,11 +328,13 @@ impl Memory {
     // ---- what is still to be written ----
 
     /// Keep it until it is written.
-    pub fn put(&self, u: &Unwritten) -> Result<()> {
+    pub fn put(&self, u: &Unwritten) -> Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // in the order in which they came, also in two programs at the same time
         let name = format!("{}-{:04}-{}.json", Local::now().timestamp_millis(), NEXT.fetch_add(1, Ordering::Relaxed) % 10_000, std::process::id());
-        self.put_at(&self.dir.join(UNWRITTEN).join(name), u)
+        let path = self.dir.join(UNWRITTEN).join(name);
+        self.put_at(&path, u)?;
+        Ok(path)
     }
 
     pub fn put_at(&self, path: &Path, u: &Unwritten) -> Result<()> {
@@ -351,13 +357,49 @@ impl Memory {
         std::fs::remove_file(path).is_ok()
     }
 
-    /// One sentence about a task that is over.
+    /// Save the answer before appending it to the history file. A full disk,
+    /// sharing violation or restart should require only a local retry.
+    pub fn save_summary(&self, path: &Path, t: &Over, did: &str) -> Result<()> {
+        let _guard = SUMMARIES.lock().unwrap();
+        if !path.try_exists()? { return Ok(()); }
+        let id = path.file_stem().and_then(|s| s.to_str()).context("missing record ID")?;
+        let did = hide(did.trim());
+        if t.summary.as_deref() != Some(&did) {
+            let mut cached = t.clone();
+            cached.summary = Some(did.clone());
+            cached.said.clear();
+            cached.texts.clear();
+            cached.steps.clear();
+            self.put_at(path, &Unwritten::Task(cached))?;
+        }
+        self.record_once(t, &did, Some(id))?;
+        if !self.take(path) && path.try_exists()? {
+            anyhow::bail!("could not retire the completed history entry");
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn record(&self, t: &Over, did: &str) -> Result<()> {
+        self.record_once(t, did, None)
+    }
+
+    /// The queue ID also covers a previous successful append followed by a
+    /// crash or failure to remove the temporary entry.
+    fn record_once(&self, t: &Over, did: &str, id: Option<&str>) -> Result<()> {
         let Some(day) = t.day().filter(|_| self.records()) else { return Ok(()) };
         if !self.file(day).exists() {
             self.drop_old(day);
         }
         let mut line = json!({"from": t.from, "to": t.to});
+        if let Some(id) = id {
+            match std::fs::read_to_string(self.file(day)) {
+                Ok(existing) if existing.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|v| v["source"] == id) => return Ok(()),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            line["source"] = json!(id);
+        }
         if let Some(n) = &t.name {
             line["name"] = json!(hide(n));
         }
@@ -383,7 +425,7 @@ impl Memory {
         for (_, u) in self.unwritten() {
             if let Unwritten::Task(t) = u && t.day().is_some_and(|d| kept.contains(&d) && (from..=to).contains(&d)) {
                 let v = json!({"from": t.from, "to": t.to, "name": t.name, "said": t.said, "steps": t.steps.len(), "ending": t.ending});
-                all.push((t.from, in_words(&v, "")));
+                all.push((t.from, in_words(&v, t.summary.as_deref().unwrap_or(""))));
             }
         }
         // what is written later stands further down in the file
@@ -608,6 +650,30 @@ pub mod tests {
         let before = m.cleared();
         m.clear().unwrap();
         assert!(!m.any() && m.cleared() > before && f.memory(3).cleared() == m.cleared());
+    }
+
+    #[test]
+    fn summaries_survive_failed_appends_and_do_not_return_after_clear() {
+        let f = Folder::new("cached-summary");
+        let (m, d) = (f.memory(7), "2026-12-27");
+        let t = over(d, 9, "a temporary request");
+        let path = m.put(&Unwritten::Task(t.clone())).unwrap();
+        let history = f.0.join(HISTORY);
+        std::fs::write(&history, "simulated blocked directory").unwrap();
+        assert!(m.save_summary(&path, &t, "already answered").is_err());
+        let Unwritten::Task(cache) = m.unwritten().pop().unwrap().1 else { panic!() };
+        assert_eq!(cache.summary.as_deref(), Some("already answered"));
+        assert!(cache.said.is_empty() && cache.texts.is_empty() && cache.steps.is_empty());
+        std::fs::remove_file(history).unwrap();
+        m.save_summary(&path, &cache, "already answered").unwrap();
+        assert!(!path.exists());
+        m.put_at(&path, &Unwritten::Task(cache.clone())).unwrap();
+        m.save_summary(&path, &cache, "already answered").unwrap();
+        assert_eq!(std::fs::read_to_string(m.file(day(d))).unwrap().lines().count(), 1);
+        let late = m.put(&Unwritten::Task(t.clone())).unwrap();
+        m.clear().unwrap();
+        m.save_summary(&late, &t, "not retained").unwrap();
+        assert!(!m.any());
     }
 
     #[test]

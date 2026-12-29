@@ -399,3 +399,55 @@ async fn with_preferences_live_alone_opens_nothing() {
         assert_eq!(r.a.doubt, !opens, "somebody who knows them is asked instead");
     }
 }
+
+#[tokio::test]
+async fn relay_background_inference_is_opt_in_and_does_not_replay_other_queues() {
+    for enabled in [false, true] {
+        let mut r = rig(if enabled { "relay-record-network" } else { "relay-record-local" });
+        let m = with_memory(&mut r);
+        let foreign = m.put(&Unwritten::Words(Default::default())).unwrap();
+        let asked = clerk(&mut r, vec![change(&[], &[])], |_| says("查看了日历")).await;
+        r.a.cfg.provider.api = crate::config::Api::Custom;
+        r.a.cfg.memory.relay_summaries = enabled;
+        r.hear("查看我的日历", 1., 1.);
+        let id = r.flight();
+        r.reply(id, Action::OpenApp { name: "Calendar".into() });
+        r.done(true);
+        r.a.stop_task("停止");
+        written(&mut r).await;
+        assert!(foreign.exists());
+        assert_eq!(asked.words().len(), usize::from(enabled));
+        assert_eq!(asked.tasks.lock().unwrap().len(), usize::from(enabled));
+        let day = chrono::Local::now().date_naive();
+        let kept = m.told(day, day, day);
+        assert!(kept.contains(if enabled { "查看了日历" } else { "opened Calendar" }), "{kept}");
+    }
+}
+
+#[tokio::test]
+async fn explicit_preference_does_not_require_passive_relay_summaries() {
+    let mut r = rig("relay-explicit-memory");
+    let m = with_memory(&mut r);
+    let asked = clerk(&mut r, vec![change(&["简洁回答"], &[])], |_| says("无")).await;
+    r.a.cfg.provider.api = crate::config::Api::Custom;
+    r.hear("记住，以后简洁回答", 1., 1.);
+    r.reply(r.flight(), Action::Remember);
+    work_in(&mut r).await;
+    assert_eq!(m.preferences(), "简洁回答");
+    assert_eq!(asked.words().len(), 1);
+    assert!(asked.tasks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_local_match_on_the_first_request_never_bypasses_custom_instructions() {
+    let mut r = rig("first-request-preferences");
+    let m = with_memory(&mut r);
+    m.set_preferences("启动工作台之前先向我确认").unwrap();
+    r.a.hearing = Hearing::Held(None);
+    r.a.cfg.provider.api = crate::config::Api::Custom;
+    r.a.cfg.model.quick = false;
+    r.a.set_programs(vec!["工作台".into()]);
+    r.a.on(Ev::Typed(crate::console_input::Typed::Line("打开工作台".into())));
+    assert!(r.presses().is_empty());
+    assert!(r.a.kept.any() && !r.a.flights.is_empty());
+}

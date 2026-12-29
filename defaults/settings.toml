@@ -7,6 +7,7 @@ proxy = ""                         # "": follow the Windows system proxy | "none
 
 [memory]                           # both are kept on this PC only, in %USERPROFILE%\.sayhand
 keep_days = 7                      # delete what you did with it after this many days; it is looked up when you ask about it. 0: record nothing. Your custom instructions stay
+relay_summaries = false            # custom APIs: opt in to extra background requests for task summaries and preference discovery
 
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]

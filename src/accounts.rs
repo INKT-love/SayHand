@@ -14,6 +14,24 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Optional service settings from the form. No request is needed to save them.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceOptions {
+    pub format: Option<crate::wire::Format>,
+    pub key_header: String,
+    pub max_output_tokens: Option<u32>,
+    pub effort: String,
+    pub speech_protocol: String,
+    pub backup: bool,
+}
+
+impl ServiceOptions {
+    pub fn wire(&self) -> crate::wire::Options {
+        crate::wire::Options { format: self.format, key_header: Some(self.key_header.trim().into()).filter(|h: &String| !h.is_empty()), max_output_tokens: self.max_output_tokens }
+    }
+}
+
 /// The two things there are to choose.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
@@ -148,7 +166,9 @@ impl Has {
 fn own(cfg: &Config, side: Side, gone: &str) -> Option<Service> {
     let mut all = cfg.services();
     all.retain(|s| s.id != gone && !side.model(s).is_empty() && side.takes(&s.url));
-    let at = all.iter().position(|s| s.id == chosen_service(cfg, side)).unwrap_or(0);
+    // A local/backup service is used only when it was selected explicitly.
+    let at = all.iter().position(|s| s.id == chosen_service(cfg, side))
+        .or_else(|| all.iter().position(|s| !s.backup && !s.local()))?;
     (at < all.len()).then(|| all.swap_remove(at))
 }
 
@@ -219,7 +239,17 @@ fn hear_with(who: Option<Who>) -> Lines {
 fn listed(s: &Service) -> Lines {
     let lines = [("name", &s.name), ("url", &s.url), ("key_env", &s.key_env), ("model", &s.model), ("speech_model", &s.speech_model)];
     // a new line goes to the top of its section
-    lines.into_iter().rev().map(|(key, v)| (format!("service.{}", s.id), key, text(v))).collect()
+    let mut listed: Lines = lines.into_iter().rev().map(|(key, v)| (format!("service.{}", s.id), key, text(v))).collect();
+    let section = format!("service.{}", s.id);
+    listed.extend([
+        (section.clone(), "format", s.format.map_or_else(|| text("auto"), |f| serde_json::to_string(&f).expect("format"))),
+        (section.clone(), "key_header", text(s.key_header.as_deref().unwrap_or_default())),
+        (section.clone(), "max_output_tokens", s.max_output_tokens.unwrap_or(0).to_string()),
+        (section.clone(), "effort", text(&s.effort)),
+        (section.clone(), "speech_protocol", text(&s.speech_protocol)),
+        (section, "backup", s.backup.to_string()),
+    ]);
+    listed
 }
 
 /// `id`: which of the services of the user's own, if it is one.
@@ -290,6 +320,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         (SPEED_CUSTOM, "fast" | "normal") => line(&format!("provider.{}", used_as(cfg, Api::Custom)), "speed", value),
         (PRECISE_DEEPSEEK, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::DeepSeek)), "precise", (value == "on").to_string())],
         (PRECISE_CUSTOM, "on" | "off") => vec![(format!("provider.{}", used_as(cfg, Api::Custom)), "precise", (value == "on").to_string())],
+        (RELAY_SUMMARIES, "on" | "off") => vec![("memory".into(), "relay_summaries", (value == "on").to_string())],
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
@@ -324,6 +355,8 @@ const SPEED_CUSTOM: &str = "speed-custom";
 /// And those for a look at every place before it is pressed. GPT has none.
 const PRECISE_DEEPSEEK: &str = "precise-deepseek";
 const PRECISE_CUSTOM: &str = "precise-custom";
+/// Shared by every custom action service; an extra paid request needs opt-in.
+const RELAY_SUMMARIES: &str = "relay-summaries";
 
 /// The provider that is meant by "GPT", "DeepSeek" or the user's own services: one the user has named counts while it is in use.
 fn used_as(cfg: &Config, api: Api) -> &str {
@@ -404,16 +437,20 @@ impl Accounts {
             other(SPEED_CUSTOM, Api::Custom),
             precise(PRECISE_DEEPSEEK, Api::DeepSeek),
             precise(PRECISE_CUSTOM, Api::Custom),
+            gives(RELAY_SUMMARIES, RELAY_SUMMARIES, if cfg.memory.relay_summaries { "on" } else { "off" }, [["off", "off"], ["on", "on"]]),
         ];
         let key = |name: &str| cfg.named(name).ok().and_then(|p| cfg.key(&p.key_env).ok()).map(|k| json!({"tail": k.tail()}));
         let service = |s: &Service| {
             let key = cfg.key(&s.key_env).ok();
-            json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model})
+            json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model,
+                "format": s.format.map_or_else(|| "auto".into(), |f| serde_json::to_value(f).unwrap().as_str().unwrap_or("auto").to_string()), "key_header": s.key_header, "max_output_tokens": s.max_output_tokens,
+                "effort": s.effort, "speech_protocol": s.speech_protocol, "backup": s.backup, "local": s.local()})
         };
         let hand = needs(&cfg.provider);
         let hears = ear(&cfg, has);
         let own = |side: Side, on: bool| own(&cfg, side, "").filter(|_| on).map_or(String::new(), |s| s.id);
         json!({
+            "build": {"variant": if cfg!(feature = "smart-interruptions") { "B" } else { "A" }, "label": if cfg!(feature = "smart-interruptions") { "B 智能插单" } else { "A 连续执行" }},
             "work": if has.has(Side::Work, hand) { hand.name() } else { "" },
             "hear": hears.map_or("", Who::name),
             "services": cfg.services().iter().map(service).collect::<Vec<_>>(),
@@ -522,7 +559,12 @@ impl Accounts {
 
     /// Keep a service that has been tried just now, and use it on this side. `id`: empty for a new one. Returns the id. A key that is not
     /// entered is the one from before, unless the address leads somewhere else now.
+    #[cfg(test)]
     pub fn enter(&self, side: Side, id: &str, name: &str, url: &str, key: &str, model: &str) -> Result<String> {
+        self.enter_with_options(side, id, name, url, key, model, None)
+    }
+
+    pub fn enter_with_options(&self, side: Side, id: &str, name: &str, url: &str, key: &str, model: &str, options: Option<&ServiceOptions>) -> Result<String> {
         let cfg = self.config();
         let all = cfg.services();
         let old = all.iter().find(|s| s.id == id);
@@ -533,6 +575,13 @@ impl Accounts {
             new.name = new.host();
         }
         *(if side == Side::Work { &mut new.model } else { &mut new.speech_model }) = model.trim().into();
+        if let Some(options) = options {
+            (new.format, new.key_header, new.max_output_tokens) = (options.format, Some(options.key_header.trim().into()).filter(|v: &String| !v.is_empty()), options.max_output_tokens);
+            (new.effort, new.speech_protocol, new.backup) = (options.effort.trim().into(), options.speech_protocol.trim().into(), options.backup);
+        }
+        new.validate().map_err(anyhow::Error::msg)?;
+        let checked_url = new.url.strip_prefix("wss://").map(|v| format!("https://{v}")).unwrap_or_else(|| new.url.clone());
+        crate::wire::base(&checked_url).map_err(|_| anyhow!(t("地址无效，不得包含凭据", "Invalid address; do not include credentials")))?;
         // whatever else is written there, the program could not start with it
         anyhow::ensure!(side.takes(&new.url) && !side.model(&new).is_empty(), "{}", t("地址或模型名称无效", "Invalid address or model name"));
         let other = if side == Side::Work { Side::Hear } else { Side::Work };
@@ -733,13 +782,13 @@ mod tests {
         a.set("mic", "realtek").unwrap();
         a.set("mode", "open").unwrap();
         // a service of one's own shows where it is, and whether there is a key for it, but not the key
-        let own = Service { id: "mine".into(), name: "我的 #1 \"中转\"".into(), url: "https://api.example.com:8443/v1".into(), key_env: "SAYHAND_NO_SUCH_KEY".into(), model: "m".into(), speech_model: String::new() };
+        let own = Service { id: "mine".into(), name: "我的 #1 \"中转\"".into(), url: "https://api.example.com:8443/v1".into(), key_env: "SAYHAND_NO_SUCH_KEY".into(), model: "m".into(), speech_model: String::new(), ..Service::default() };
         a.write([listed(&own), put_on(Side::Work, Some(Who::Custom), "mine")].concat()).unwrap();
         let s = a.state(&mics);
         assert_eq!((&s["work"], &s["talk"]["mode"], &s["talk"]["mic"]), (&json!("custom"), &json!("open"), &json!(mics[0])));
         assert!(a.config().provider.precise && precise(&a)[1] == "precise-custom precise on");
         assert!(a.config().provider.pace == Pace::Fast && speeds(&a)[1] == "speed-custom speed fast", "chosen before there was one");
-        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": ""}]);
+        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": "", "format": "auto", "key_header": null, "max_output_tokens": null, "effort": "", "speech_protocol": "auto", "backup": false, "local": false}]);
         assert_eq!((&s["services"], &s["service"]), (&shown, &json!({"work": "mine", "hear": ""})));
         assert!(a.ready(), "whether it wants a key is its own business");
         // as it was delivered, but for who is used and the language
@@ -805,7 +854,7 @@ mod tests {
     }
 
     fn service(id: &str, url: &str, models: [&str; 2]) -> Service {
-        Service { id: id.into(), name: id.into(), url: url.into(), key_env: Service::key_name(id), model: models[0].into(), speech_model: models[1].into() }
+        Service { id: id.into(), name: id.into(), url: url.into(), key_env: Service::key_name(id), model: models[0].into(), speech_model: models[1].into(), ..Service::default() }
     }
 
     #[test]
@@ -983,5 +1032,71 @@ mod tests {
         assert_eq!(judged(StatusCode::UNAUTHORIZED, "").unwrap_err(), "API Key 无效");
         assert_eq!(judged(StatusCode::FORBIDDEN, "unsupported_country_region_territory").unwrap_err(), "当前地区不可用");
         assert_eq!(judged(StatusCode::BAD_GATEWAY, "").unwrap_err(), "无法连接");
+    }
+}
+
+
+#[cfg(test)]
+mod manual_service_tests {
+    use super::*;
+
+    #[test]
+    fn relay_summaries_are_opt_in_and_the_switch_roundtrips_only_its_memory_flag() {
+        let mut settings = "[memory]\nkeep_days = 3\n[provider.openai]\nmodel = 'unchanged-execution-model'\n[hear]\nby = 'none'\n".to_string();
+        let initial = Config::from_text(&settings).unwrap();
+        assert!(!initial.memory.relay_summaries, "old files without the new key stay local");
+        assert!(!Config::delivered().memory.relay_summaries, "new installs stay local too");
+        for (value, enabled) in [("on", true), ("off", false)] {
+            let cfg = Config::from_text(&settings).unwrap();
+            let lines = chosen(RELAY_SUMMARIES, value, &cfg).unwrap();
+            assert_eq!(lines, vec![("memory".into(), "relay_summaries", enabled.to_string())]);
+            for (section, key, value) in lines {
+                settings = with_line(&settings, &section, key, &value).unwrap();
+            }
+            let cfg = Config::from_text(&settings).unwrap();
+            assert_eq!((cfg.memory.relay_summaries, cfg.memory.keep_days), (enabled, 3));
+            assert_eq!(cfg.provider.model, "unchanged-execution-model");
+            assert!(cfg.ear.is_none(), "changing summaries must not turn on speech");
+            assert_eq!(settings.matches("relay_summaries =").count(), 1);
+        }
+        for value in ["", "true", "maybe", "on\nkeep_days = 0"] {
+            assert!(chosen(RELAY_SUMMARIES, value, &initial).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn backup_ears_are_selected_only_by_an_explicit_service_choice() {
+        let settings = r#"
+[service.a_local]
+url = "http://127.0.0.1:18769/v1"
+speech_model = "local"
+speech_protocol = "form"
+backup = true
+[service.z_cloud]
+url = "https://speech.example/v1"
+speech_model = "cloud"
+speech_protocol = "form"
+"#;
+        let cfg = Config::from_text(settings).unwrap();
+        assert_eq!(own(&cfg, Side::Hear, "").unwrap().id, "z_cloud");
+        let chosen = Config::from_text(&format!("{settings}\n[transcribe.custom]\nservice='a_local'\n")).unwrap();
+        assert_eq!(own(&chosen, Side::Hear, "").unwrap().id, "a_local");
+        assert!(own(&cfg, Side::Hear, "z_cloud").is_none(), "a missing cloud ear must not start its backup");
+    }
+
+    #[test]
+    fn saving_service_lines_roundtrips_every_manual_option_without_a_key() {
+        let service = Service {
+            id: "manual".into(), name: "Gateway".into(), url: "https://gateway.example/v1".into(),
+            model: "gpt-6.1-sol".into(), effort: "low".into(), format: Some(crate::wire::Format::Responses),
+            key_header: Some("api-key".into()), max_output_tokens: Some(8192),
+            speech_model: "asr".into(), speech_protocol: "form".into(), backup: true, ..Default::default()
+        };
+        let mut text = String::new();
+        for (section, key, value) in listed(&service) { text = with_line(&text, &section, key, &value).unwrap(); }
+        let actual = Config::from_text(&text).unwrap().services().pop().unwrap();
+        assert_eq!((actual.format, actual.key_header.as_deref(), actual.max_output_tokens, actual.effort.as_str()), (service.format, Some("api-key"), Some(8192), "low"));
+        assert!(actual.backup && actual.speech_protocol == "form");
+        assert!(!text.contains("unit-test-key"));
     }
 }

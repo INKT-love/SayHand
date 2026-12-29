@@ -38,6 +38,9 @@ pub struct Over {
     /// What the model has noted or answered.
     pub texts: Vec<String>,
     pub ending: String,
+    /// Once generated, disk retries must not ask a model a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// A step in words, without places. `pressed`: what the model said it was. None: it is of no interest later.
@@ -85,7 +88,19 @@ impl Over {
             steps: before.into_iter().chain(steps[left..].iter().map(|s| cut(s, TEXT))).collect(),
             texts: texts[texts.len().saturating_sub(TEXTS)..].iter().map(|s| cut(s, TEXT)).collect(),
             ending: ending.into(),
+            summary: None,
         }
+    }
+
+    /// An inexpensive record of observed steps, without the utterance, typed
+    /// content, assistant replies or a guess that the whole task succeeded.
+    pub fn local_summary(&self) -> String {
+        let description = if self.steps.is_empty() {
+            self.name.as_deref().unwrap_or(&self.ending).to_string()
+        } else {
+            self.steps.join("; ")
+        };
+        both_ends(&hide(&description), NOTE)
     }
 
     /// The day on which it was over.

@@ -61,6 +61,7 @@ Custom instructions and history are kept on this PC only, in `%USERPROFILE%\.say
 Custom instructions are in `preferences.txt`, which can be changed with any text editor: one on each line; if one has several paragraphs, its further lines begin with two spaces. All of them together may have 2000 characters, and what is beyond that is not used.
 
 - `keep_days` (7): how many days the history is kept. 0 records nothing. Custom instructions are not affected and never expire.
+- `relay_summaries` (false): custom execution services keep local step summaries. Enable to send additional billable background requests for summaries and preferences. Explicit requests to remember a preference are handled separately.
 
 ### [model]
 
@@ -88,7 +89,7 @@ DeepSeek and your own services:
 - `twice` (fast true, normal false): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
 - `second_look_times` (1): ask that question so many times at once, 1 to 5. With more than one, the first answer counts that agrees with the first look or with another one, so one that is off does no harm; this look costs that many times as much. Without effect if `second_look = false`.
-- `precise` (false): "Precise clicking" in the settings window. With true, the spot is checked on an enlarged picture of the screen as it is at that moment, before every press of a mouse button: click, double click, right click and the start of a drag. If it is a little off, the pointer moves there first; if the thing is not there, nothing is pressed and the model looks again. Each press usually takes about 1 s longer and costs a little more. If the request fails, gives no clear answer or takes longer than 3.5 s, the original spot is pressed. While it is on, `second_look` has no effect; `second_look_times` still counts. Turn it on if clicks often miss.
+- `precise` (false): enlarge the latest view before each press. Only the grab point of a drag is corrected; the destination is checked separately. A timeout, failed or inconclusive check or a changed target blocks the press. Repeated failures stop the task. This replaces `second_look`; `second_look_times` still applies. Additional checks can increase time and cost.
 - `red_cross` (true): when a click changed nothing, or aimed at something small, the next screenshot for the model has a small red cross where the click went, so that it can correct itself. Only that picture has it; nothing is drawn on the screen, and it costs nothing. false: no cross, and it is harder for the model to know how far off it was.
 
 DeepSeek only:
@@ -115,6 +116,9 @@ The settings window writes them, one section `[service.<id>]` each, as many as y
 - `url`: the address of the service. It begins with `https://` or `http://` and usually ends with `/v1`; SayHand adds the rest. With a wrong one you will be told that it cannot connect or that nothing is there.
 - `key_env`: the name of its key, `SAYHAND_KEY_<ID>` if nothing is written. The key itself is not in this file: enter it in the settings window, or set an environment variable or a line in `.env` of this name. A key entered in the window only goes to the address it was entered for. If you change the address here, enter the key again.
 - `model`: its model that does the work, which must be able to see images. `speech_model`: its model that writes down speech. Write the names exactly as the service does, or it will refuse them. In the settings window you can choose them from a list and test them.
+- `format`: `responses`, `chat`, `messages` or `generate_content`. If omitted, a matching detection cache is required. Selecting a protocol manually does not send test requests.
+- `effort`: reasoning level such as `low`. `max_output_tokens`: output limit. `key_header`: the header name, never the key itself. Support depends on the provider.
+- `speech_protocol`: `form`, `message`, `asked`, `line`, `ali_line` or `auto` (cached). `backup = true` marks a manual backup. Action and speech services are selected separately.
 
 Which one is used: `service = "<id>"` in `[provider.custom]` with `[model] provider = "custom"` for the work, and in `[transcribe.custom]` with `[hear] by = "custom"` for speech. It can be the same one or two different ones. If there is no service with that id, the message names those there are.
 

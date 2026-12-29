@@ -25,6 +25,9 @@ impl Drop for Rig {
     }
 }
 
+#[path = "speech_flow_tests.rs"]
+mod speech_flow_tests;
+
 /// The owner's layout: two 2560x1440 displays side by side, the second one a little lower.
 fn two_screens() -> Vec<crate::displays::Display> {
     let d = |x, y, primary| crate::displays::Display { x, y, w: 2560, h: 1440, scale: 100, primary };
@@ -446,6 +449,7 @@ async fn a_question_that_hangs_gets_a_twin_even_where_only_one_is_allowed() {
     let ago = Instant::now() - Duration::from_millis(r.a.cfg.model.hedge_ms + 100);
     let f = r.a.flights.get_mut(&id).unwrap();
     (f.t0, f.heard_of) = (ago, ago);
+    f.prepared = Some(f.t0);
     r.a.on_tick();
     assert_eq!(r.a.flights.values().filter(|f| f.why == "hedge").count(), 1);
     r.hear("快点", 0.9, 0.9);
@@ -463,6 +467,7 @@ async fn a_service_that_stays_silent_is_asked_later_and_later() {
     for (ms, n) in [(2600, 1), (2600, 1), (2600, 2), (9000, 2), (1100, 3)] {
         for f in r.a.flights.values_mut() {
             (f.t0, f.heard_of) = (f.t0 - Duration::from_millis(ms), f.heard_of - Duration::from_millis(ms));
+            f.prepared = Some(f.t0);
         }
         r.a.on_tick();
         assert_eq!(hedges(&r), n, "{ms} ms later");
@@ -502,6 +507,32 @@ async fn a_service_that_stays_silent_is_asked_later_and_later() {
     assert_eq!((r.presses(), r.a.troubled, r.a.unheard), (vec!["click(300, 300)".to_string()], false, 0));
 }
 
+#[tokio::test]
+async fn a_lost_relay_answer_needs_an_explicit_retry_or_new_words() {
+    for manual in [true, false] {
+        let mut r = rig(if manual { "relay-retry" } else { "relay-more" });
+        r.a.cfg.provider.api = crate::config::Api::Custom;
+        r.a.cfg.model.quick = false;
+        r.hear("查一下日历", 1., 1.);
+        let id = r.flight();
+        r.a.on_model(id, (1920, 1080), ModelEv::Prepared(Instant::now()));
+        r.a.on_model(id, (1920, 1080), ModelEv::Failed("response stream interrupted".into()));
+        r.a.ask("silence");
+        r.a.on_tick();
+        assert!(r.a.flights.is_empty() && r.a.task.again.is_none() && r.a.troubled && r.a.task.relay_wait);
+        if manual {
+            r.a.try_again();
+            assert_eq!(r.asked(), Some("retry"));
+        } else {
+            r.hear("先查明天的", 1., 1.);
+        }
+        assert!(!r.a.task.relay_wait);
+        assert_eq!(r.a.flights.len(), 1);
+        r.reply(id, click(400,300));
+        assert!(r.presses().is_empty(), "a late call from a failed response must stay dead");
+    }
+}
+
 /// The button beside "没有回应" does something also while the old questions hang.
 #[tokio::test]
 async fn trying_again_does_not_wait_for_what_hangs() {
@@ -512,6 +543,7 @@ async fn trying_again_does_not_wait_for_what_hangs() {
     assert_eq!(r.a.flights.len(), 1, "that one has only just been asked");
     for f in r.a.flights.values_mut() {
         (f.t0, f.heard_of) = (f.t0 - Duration::from_secs(4), f.heard_of - Duration::from_secs(4));
+        f.prepared = Some(f.t0);
     }
     r.a.unheard = 2;
     r.a.try_again();
@@ -2451,8 +2483,14 @@ impl Rig {
     /// The same; `changes`: whether anything on the screen is seen to change after this step.
     async fn until_with(&mut self, what: &str, is: impl Fn(&Rig) -> bool, changes: impl Fn(&str) -> bool) -> Vec<String> {
         let (t0, mut did) = (Instant::now(), vec![]);
+        let mut progress = (self.a.counter, t0);
         while !is(self) {
-            if t0.elapsed() > Duration::from_secs(8) {
+            // Debug encoding and local HTTP can take several seconds per picture. Guard
+            // both a stalled step and a runaway loop rather than timing a whole script as one turn.
+            if self.a.counter != progress.0 {
+                progress = (self.a.counter, Instant::now());
+            }
+            if progress.1.elapsed() > Duration::from_secs(8) || t0.elapsed() > Duration::from_secs(60) {
                 panic!("{what} never came\n{}\n{}", self.log(), self.written());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

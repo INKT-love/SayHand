@@ -2,6 +2,107 @@ use super::*;
 use crate::wire::tests::{Asked, Reply, service, stream};
 use std::sync::{Arc, Mutex};
 
+#[tokio::test]
+async fn an_uncertain_first_response_stops_before_retrying_or_trying_another_format() {
+    for (status,kind,text) in [
+        (200,"text/event-stream",format!("data: {}\n\n",json!({"type":"response.created","response":{"id":"partial"}}))),
+        (200,"application/json","{broken".to_string()),
+        (502,"application/json",json!({"error":{"message":"upstream disconnected after submission"}}).to_string()),
+        (504,"application/json",json!({"error":{"message":"upstream timed out"}}).to_string()),
+    ] {
+        let (url,got)=service(move |_|(status,kind,text.clone())).await;
+        let error=probe(&crate::vision::client().unwrap(),&url,"synthetic-model",None,|_|()).await.unwrap_err();
+        assert!(matches!(error,Refusal::Uncertain(_)),"{error:?}");
+        assert!(error.text().contains("未知") && error.text().contains("未重试"));
+        assert_eq!(got.lock().unwrap().len(),1,"an uncertain {status} response must not spend another request on a different format");
+    }
+    for status in [429,503] {
+        let (url,got)=service(move |_|no(status,"busy")).await;
+        let error=probe(&crate::vision::client().unwrap(),&url,"synthetic-model",None,|_|()).await.unwrap_err();
+        assert_eq!(error,Refusal::Busy);
+        assert_eq!(got.lock().unwrap().len(),1,"a busy service is not repeatedly probed");
+    }
+}
+
+#[tokio::test]
+async fn uncertainty_during_calming_or_conversation_checks_stops_at_that_request() {
+    for (thought,fail_at) in [(0,2),(900,2),(0,3)] {
+        let count=Arc::new(AtomicU32::new(0));
+        let seen=count.clone();
+        let (url,got)=service(move |_| {
+            let number=seen.fetch_add(1,Ordering::Relaxed)+1;
+            if number==fail_at { (200,KIND,"data: {\"choices\":[]}\n\n".into()) }
+            else { chat(&hits(Places::Pixels,0),thought) }
+        }).await;
+        let options=wire::Options { format:Some(Format::Chat),..Default::default() };
+        let error=probe_with(&crate::vision::client().unwrap(),&url,"synthetic-model",None,&options,|_|()).await.unwrap_err();
+        assert!(matches!(error,Refusal::Uncertain(_)),"{thought}, {fail_at}: {error:?}");
+        assert_eq!(got.lock().unwrap().len(),fail_at as usize,"no alternate reasoning mode, picture size, or protocol follows uncertainty");
+    }
+}
+
+#[tokio::test]
+async fn uncertainty_during_diagnosis_or_after_a_websocket_submission_stops_the_check() {
+    let (url,got)=service(|_|(200,KIND,"data: {\"choices\":[]}\n\n".into())).await;
+    let http=crate::vision::client().unwrap();
+    let service=Service { http:&http,auth:None,model:"synthetic-model",pictures:Default::default(),asked:AtomicU32::new(0),options:Default::default() };
+    assert!(matches!(service.diagnosed(&url,&Manner::new(Format::Chat),"known rejection".into()).await,Refusal::Uncertain(_)));
+    assert_eq!(got.lock().unwrap().len(),1,"the no-tools diagnostic must not follow a broken no-picture request");
+    let (url,mut got)=crate::conversation::tests::stand_in(|_|None).await;
+    let found=Found { address:url,manner:Manner::new(Format::Responses),places:Places::Pixels,aims:true,large:false,thinks:false,line:false,ms:1,options:Default::default() };
+    assert!(matches!(service.line(&found).await,Err(Refusal::Uncertain(_))));
+    assert_eq!(got.recv().await.unwrap()["type"],"response.create");
+    assert!(got.try_recv().is_err(),"a lost first answer must not be followed by a second websocket question");
+}
+
+#[tokio::test]
+async fn native_gemini_detection_retains_coordinate_and_signed_history_checks() {
+    let (url, got) = service(|a| {
+        if !a.path.contains(":streamgeneratecontent") { return nothing(); }
+        assert!(a.head.contains("x-goog-api-key: sk-test"));
+        let size = if a.body["contents"].as_array().is_some_and(|turns| turns.iter().any(|t| t["role"] == "model")) { TRIED } else { SIZE };
+        let native = json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"act","args":hits_on(size,Places::Thousandths,0)},"thoughtSignature":"native-signed-call"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10}});
+        (200,"application/json",native.to_string())
+    }).await;
+    let auth = Auth::Key(crate::key::Key::fake("sk-test"));
+    let options = wire::Options { format:Some(Format::GenerateContent), max_output_tokens:Some(2048), key_header:None };
+    let found = probe_with(&crate::vision::client().unwrap(), &format!("{url}/v1beta"), "gemini-test", Some(&auth), &options, |_| ()).await.unwrap();
+    assert!(found.aims && found.large && !found.line && found.matches(&options));
+    assert_eq!(found.places, Places::Thousandths);
+    assert_eq!(found.manner.format, Format::GenerateContent);
+    let requests = got.lock().unwrap();
+    let follow_up = requests.iter().find(|a| a.body["contents"].as_array().is_some_and(|turns| turns.iter().any(|t| t["role"] == "model"))).unwrap();
+    assert!(follow_up.body["contents"].as_array().unwrap().iter().any(|turn| turn["parts"].as_array().is_some_and(|parts| parts.iter().any(|p| p["thoughtSignature"] == "native-signed-call"))));
+    assert_eq!(follow_up.body["generationConfig"]["maxOutputTokens"], 2048);
+}
+
+#[tokio::test]
+async fn explicit_detection_uses_the_custom_header_without_trying_other_formats_or_websockets() {
+    let (url, got) = service(|a| {
+        assert!(a.path.ends_with("/responses"));
+        assert!(a.head.contains("api-key: sk-test") && !a.head.contains("authorization:"));
+        responses(&hits(Places::Pixels,0))
+    }).await;
+    let auth = Auth::Key(crate::key::Key::fake("sk-test"));
+    let options = wire::Options { format:Some(Format::Responses), max_output_tokens:Some(1024), key_header:Some("api-key".into()) };
+    let found = probe_with(&crate::vision::client().unwrap(), &url, "some-model", Some(&auth), &options, |_| ()).await.unwrap();
+    assert!(found.matches(&options) && !found.line);
+    assert!(!found.matches(&wire::Options::default()));
+    assert_eq!(found.service_with(&options).manner().key_header.as_deref(), Some("api-key"));
+    assert!(got.lock().unwrap().iter().all(|a| a.body["max_output_tokens"] == 1024));
+}
+
+#[test]
+fn older_capability_caches_remain_usable_only_with_automatic_options() {
+    let old = json!({"address":"https://gateway.example/v1/responses","manner":{"format":"responses","depth":"reasoning","least":"none","without":[]},
+        "places":"pixels","aims":true,"large":true,"thinks":false,"line":false,"ms":120});
+    let found: Found = serde_json::from_value(old).unwrap();
+    assert!(found.matches(&wire::Options::default()));
+    assert!(!found.matches(&wire::Options { format:Some(Format::Chat), ..Default::default() }));
+    assert!(!found.matches(&wire::Options { key_header:Some("api-key".into()), ..Default::default() }));
+    assert_eq!(found.service().manner().format, Format::Responses);
+}
+
 /// A model that sees the blocks and says where they are. `places`: in its own numbers.
 fn hits(places: Places, off: i32) -> Value {
     hits_on(SIZE, places, off)
@@ -241,6 +342,16 @@ async fn why_it_cannot_be_used() {
     assert_eq!(probe(&http, "http://example.com/v1", "m", None, |_| {}).await.unwrap_err(), Refusal::Address(BadAddress::Open));
 }
 
+#[test]
+fn busy_statuses_keep_explicit_model_and_quota_diagnostics() {
+    for status in [429,503] {
+        assert_eq!(meaning(status,"{\"error\":\"busy\"}"),Some(Refusal::Busy));
+        assert_eq!(meaning(status,"{\"error\":{\"message\":\"insufficient_quota\"}}"),Some(Refusal::Money));
+    }
+    assert_eq!(meaning(503,"{\"error\":{\"message\":\"model not found\"}}"),Some(Refusal::NoModel(vec![])));
+    assert_eq!(meaning(401,"unauthorized"),Some(Refusal::Key));
+}
+
 #[tokio::test]
 async fn names_like_the_one_that_is_not_there() {
     let w = tried("/v1", |a| match a.path.as_str() {
@@ -273,9 +384,9 @@ async fn a_line_that_remembers() {
         })
         .await;
         let (http, auth) = (crate::vision::client().unwrap(), Auth::Key(crate::key::Key::fake("sk-test")));
-        let s = Service { http: &http, auth: Some(&auth), model: "m", pictures: Default::default(), asked: AtomicU32::new(0) };
-        let f = Found { address: url, manner: Manner::new(Format::Responses), places: Places::Pixels, aims: true, large: false, thinks: false, line: false, ms: 1 };
-        assert_eq!(s.line(&f).await, line);
+        let s = Service { http: &http, auth: Some(&auth), model: "m", pictures: Default::default(), asked: AtomicU32::new(0), options: Default::default() };
+        let f = Found { address: url, manner: Manner::new(Format::Responses), places: Places::Pixels, aims: true, large: false, thinks: false, line: false, ms: 1, options: Default::default() };
+        assert_eq!(s.line(&f).await.unwrap(), line);
         let (first, second) = (got.recv().await.unwrap(), got.recv().await.unwrap());
         assert_eq!((&first["type"], &first["store"], &second["previous_response_id"]), (&json!("response.create"), &json!(false), &json!("r1")));
     }
@@ -285,7 +396,7 @@ async fn a_line_that_remembers() {
 fn what_was_found_is_kept_beside_the_keys() {
     let dir = std::env::temp_dir().join(format!("sayhand-found-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let f = |ms| Found { address: "https://x.com/v1/responses".into(), manner: Manner { depth: Depth::Effort, least: "low".into(), without: [Extra::Sealed].into(), ..Manner::new(Format::Chat) }, places: Places::Thousandths, aims: true, large: false, thinks: false, line: true, ms };
+    let f = |ms| Found { address: "https://x.com/v1/responses".into(), manner: Manner { depth: Depth::Effort, least: "low".into(), without: [Extra::Sealed].into(), ..Manner::new(Format::Chat) }, places: Places::Thousandths, aims: true, large: false, thinks: false, line: true, ms, options: Default::default() };
     let of = |url: &str, model: &str| kept_in::<Found>(&dir, "model", url, model);
     assert_eq!(of("https://x.com/v1", "a"), None);
     keep_in(&dir, "model", "https://x.com/v1/", "a", &f(1)).unwrap();
@@ -306,7 +417,7 @@ fn every_reason_is_said_in_words() {
     let long = Refusal::Other(json!({"error": {"message": format!("bad\n{}", "字".repeat(100))}}).to_string()).text();
     assert!(long.starts_with("服务拒绝了请求：bad 字字") && long.ends_with('…') && long.chars().count() == 8 + SHOWN + 1, "{long}");
     assert_eq!([Refusal::Unreachable.field(), Refusal::Key.field(), Refusal::Blind.field(), Refusal::Money.field()], ["url", "key", "model", ""]);
-    for r in [Refusal::Address(BadAddress::Open), Refusal::Address(BadAddress::Secret), Refusal::Address(BadAddress::Unreadable), Refusal::Key, Refusal::Money, Refusal::Busy, Refusal::NoModel(vec![]), Refusal::NoModel(vec!["a".into(), "b".into()]), Refusal::Blind, Refusal::NoHands, Refusal::Unreachable, Refusal::NotAnApi, Refusal::Other("x".into())] {
+    for r in [Refusal::Address(BadAddress::Open), Refusal::Address(BadAddress::Secret), Refusal::Address(BadAddress::Unreadable), Refusal::Key, Refusal::Money, Refusal::Busy, Refusal::NoModel(vec![]), Refusal::NoModel(vec!["a".into(), "b".into()]), Refusal::Blind, Refusal::NoHands, Refusal::Unreachable, Refusal::NotAnApi, Refusal::Uncertain("connection lost".into()), Refusal::Other("x".into())] {
         assert!(!r.text().is_empty());
     }
     assert!(Refusal::NoModel(vec!["a".into(), "b".into()]).text().contains("a、b"));

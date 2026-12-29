@@ -17,6 +17,7 @@ button{border:0;background:none;padding:0;text-align:left;cursor:default}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
 h1{margin:0;font-size:28px;line-height:1.35;font-weight:400}
 main{position:relative;height:100%;display:flex;flex-direction:column;padding:0 36px 28px}
+main[data-page="home"],main[data-page="model"]{overflow:hidden auto;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
 main>header{height:44px;flex:none;margin:0 -14px;display:flex;justify-content:space-between}
 main>header .txt{padding:0 14px}
 main.in>:not(header){animation:in .42s var(--out) backwards}
@@ -144,6 +145,22 @@ input::-ms-reveal{display:none}
 .form .field.off{box-shadow:0 0 0 1.5px var(--bad)}
 /* the models there are, below the line for the name */
 .form .field{position:relative}
+.service-fields{flex:1;min-height:100px;overflow:auto;padding:2px 3px 8px;margin:12px -3px 0;scrollbar-width:thin}
+.service-fields .form{margin-top:0}
+.advanced{margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--soft);font-size:13px}
+.advanced summary{cursor:pointer}
+.advanced label{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px}
+.advanced input,.advanced select{min-width:0;width:58%;height:32px;border:1px solid var(--line);border-radius:6px;background:var(--bg);padding:2px 6px}
+.advanced input[type=checkbox]{width:18px;height:18px}
+.probe-consent{font-size:12px;color:var(--sub);display:flex;gap:8px;align-items:flex-start;margin:8px 0}
+.probe-consent input{margin-top:4px;flex:none}
+.speech-status{padding:9px 12px;background:var(--soft);border-radius:12px;font-size:13px;margin-bottom:10px}
+.speech-status p{margin:0;overflow-wrap:anywhere}
+.speech-status .runtime-note{margin-top:4px;color:var(--sub);font-size:12px}
+.speech-status .task-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.service-status-note{font-size:12px;color:var(--sub);margin:6px 0}
+.speech-actions{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}
+.build-label{font-size:12px;color:var(--sub);text-align:center;margin-top:0}
 .field .turn{padding:0 14px 0 6px;pointer-events:none}
 .pop.names{left:0;right:0;top:calc(100% + 6px);max-height:none}
 .pop.names div{display:flex;align-items:center;gap:10px;min-height:40px;padding:8px 12px;border-radius:10px;font-size:15px;line-height:1.4}
@@ -263,6 +280,28 @@ const WORDS = {
     ideas: [["Take more initiative", "Take more initiative"], ["Talk less", "Talk less"], ["Ask me first", "Ask me before you do anything"], ["Teach me", "Teach me how, do not do it for me"], ["Browser: …", "Use … as my browser"]],
   },
 };
+Object.assign(WORDS.zh, {
+  "relay-summaries": "联网生成使用摘要",
+  "relay-summaries-note": "所有第三方操作服务共用。关闭时使用本地简要记录；打开后会在任务结束时额外发送请求，可能计费。不影响你明确要求记住的偏好。",
+  saveUse: "保存并使用", advanced: "接口与高级设置", protocol: "文字协议", autoProtocol: "自动（仅使用已检测结果）",
+  header: "Key Header", limit: "输出上限", reasoning: "推理档位", automatic: "默认", noLimit: "不限制",
+  speechProtocol: "听写协议", localBackup: "手动备用服务", cloudFirst: "默认使用云端；本机备用仅在手动选择后启用，不自动切换。",
+  detect: "检测能力", probeConsent: "同意向此服务发送少量合成测试样本；可能产生费用。", probeHint: "保存不发送测试样本。自动协议需先检测，也可直接手动选择协议。",
+  speechFailure: "听写已暂停", listenAgain: "重新聆听（不重传）", resumeSaved: "继续之前的任务", clearSaved: "取消暂存任务", clearSavedSure: "取消全部暂存任务？", savedCount: (n) => "已暂存 " + n + " 个任务", waitingSpeech: "已暂停，等待新的语音",
+  userPaused: "聆听已由你暂停", settingsPending: "设置已保存，等待当前任务结束后生效。", localInUse: "本次正使用本地听写；已保存的云端配置未更改。", localSpeech: "本地听写", localSession: "仅本次启动，云端设置仍保留", resumeTitle: "待恢复：", currentTitle: "当前任务：", smartRule: "明确说“先帮我…”或“插个任务…”才插单；普通补充继续当前任务。", operationTimeout: "等待超时，结果尚未确认。没有自动重试，请核对后再操作。", saving: "正在保存…",
+  branchA: "A 连续执行", branchB: "B 智能插单", formProtocol: "文件上传（OpenAI / DeepSeek ASR）", messageProtocol: "音频消息", askedProtocol: "多模态听写", lineProtocol: "实时转写", aliLineProtocol: "阿里云实时",
+});
+Object.assign(WORDS.en, {
+  "relay-summaries": "Online usage summaries",
+  "relay-summaries-note": "Shared by all custom action services. Off uses brief local records. On sends an extra request after each task and may cost money. Preferences you explicitly ask to remember are unaffected.",
+  saveUse: "Save and use", advanced: "Protocol and advanced settings", protocol: "Text protocol", autoProtocol: "Auto (cached detection only)",
+  header: "Key header", limit: "Output limit", reasoning: "Reasoning", automatic: "Default", noLimit: "No limit",
+  speechProtocol: "Speech protocol", localBackup: "Manual backup service", cloudFirst: "Cloud first. Local backups start only when selected explicitly; services never switch automatically.",
+  detect: "Detect capabilities", probeConsent: "Allow a few synthetic test samples to this service. Charges may apply.", probeHint: "Saving sends no test sample. Auto requires detection; choose a protocol to configure it manually.",
+  speechFailure: "Speech is paused", listenAgain: "Listen again (no resend)", resumeSaved: "Resume previous task", clearSaved: "Cancel saved tasks", clearSavedSure: "Cancel all saved tasks?", savedCount: (n) => n + " saved tasks", waitingSpeech: "Paused; waiting for new speech",
+  userPaused: "Listening paused by you", settingsPending: "Settings saved; they will apply after the current task.", localInUse: "Local speech is active for this launch. Your saved cloud configuration is unchanged.", localSpeech: "Local speech", localSession: "This launch only; cloud settings are saved", resumeTitle: "To resume: ", currentTitle: "Current task: ", smartRule: "Only explicit requests such as “do this first” insert a task. Ordinary additions continue the current task.", operationTimeout: "Timed out; the result is unconfirmed. No automatic retry was sent. Check before trying again.", saving: "Saving…",
+  branchA: "A Continuous execution", branchB: "B Smart interruptions", formProtocol: "File upload (OpenAI / DeepSeek ASR)", messageProtocol: "Audio message", askedProtocol: "Multimodal transcription", lineProtocol: "Realtime transcription", aliLineProtocol: "Alibaba realtime",
+});
 const line = (d, color, w = 18, more = "") => `<svg aria-hidden="true" ${more} width="${w}" height="${w}" viewBox="0 0 18 18" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
 const ICON = {
   back: line("M11 3.5 5.5 9l5.5 5.5", "currentColor"),
@@ -288,7 +327,7 @@ const tell = (what, more) => host && host.postMessage({ do: what, ...more });
 // What the program says. lang: zh, en. work, hear: whose account does the work (plan, api, deepseek, custom) and whose writes down what is said (api, deepseek, custom); "" none.
 // acc: the accounts there are: plan: { mail }, api, deepseek: { tail }; null: not connected.
 // services: the user's own ones, [{ id, name, url, host, key: there is one, tail, work, hear: the model chosen there for each, "" none yet, full: { work, hear: what the service calls it, "" where its id says it all }, after: { work, hear: null: it does nothing there, or who takes over if it is deleted, { who, id }, who "": nobody } }]. service: { work, hear: the id of the one that is used, "" none of them }.
-// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others, one for all of the user's own services; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done.
+// rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others, one for all of the user's own services; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done. relay-summaries is one opt-in memory setting shared by custom action services.
 // page: the one to begin with, if there is one. talk: { mode: key | open, key: "f8", name: "F8", mic: "", mics: ["…"], looking: the microphones are still being looked for }. prefs: { lines: ["…"], most, log }: one of them may have several paragraphs; most is how long all of them together may be; log: there is something to clear.
 let state = null;
 // Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
@@ -311,8 +350,8 @@ const again = (side) => { const all = state.services.filter((x) => x[side]); ret
 // whose account would be used with this tab; "": it has to be connected first
 const owner = (side, tab) => (tab !== "gpt" ? (acc(side, tab) ? tab : "") : ["plan", "api"].includes(state.work) ? state.work : state.acc.plan ? "plan" : state.acc.api ? "api" : "");
 const tabOf = (side) => (side === "work" && ["plan", "api"].includes(state.work) ? "gpt" : state[side] || TABS[side].find((t) => owner(side, t)) || TABS[side][side === "hear" ? 1 : 0]);
-const big = (side) => { const u = state[side]; return !u ? w("unset") : u === "custom" ? acc(side, u).full[side] || acc(side, u)[side].split("/").pop() : side === "work" && u !== "deepseek" ? "GPT" : NAMES[u]; };
-const small = (side) => { const u = state[side]; return !u ? (side === "hear" && state.work === "plan" ? w("noHear") : "") : u === "plan" ? w("plan") : u === "custom" ? acc(side, u).name : "API Key"; };
+const big = (side) => { if (side === "hear" && state.speech_status?.local_override === true) return w("localSpeech"); const u = state[side]; return !u ? w("unset") : u === "custom" ? acc(side, u).full[side] || acc(side, u)[side].split("/").pop() : side === "work" && u !== "deepseek" ? "GPT" : NAMES[u]; };
+const small = (side) => { if (side === "hear" && state.speech_status?.local_override === true) return w("localSession"); const u = state[side]; return !u ? (side === "hear" && state.work === "plan" ? w("noHear") : "") : u === "plan" ? w("plan") : u === "custom" ? acc(side, u).name : "API Key"; };
 
 // --- building ---
 
@@ -401,6 +440,48 @@ const space = (h) => el("div", { style: `height:${h}px;flex:none` });
 
 const privacy = () => text(w("privacy"), () => tell("open", { what: "privacy" }), { style: "margin-top:auto;align-self:center" });
 
+// Replies can arrive after cancellation, editing, or another account's request. Only the active id may change the form.
+let operationNumber = 0, operation = null, operationTimer = 0;
+function cancelOperation(sendCancel = true) {
+  clearTimeout(operationTimer);
+  operationTimer = 0;
+  if (operation && sendCancel) tell("cancel");
+  operation = null;
+}
+function beginOperation(kind, payload, patience = 30000) {
+  cancelOperation();
+  const request_id = ++operationNumber;
+  operation = { id: request_id, kind };
+  operationTimer = setTimeout(() => operationExpired(request_id), patience);
+  tell(kind, { ...payload, request_id });
+  return request_id;
+}
+function finishOperation(message, kinds) {
+  if (!operation || operation.id !== message.request_id || !kinds.includes(operation.kind)) return false;
+  cancelOperation(false);
+  return true;
+}
+function operationExpired(id) {
+  if (!operation || operation.id !== id) return;
+  const kind = operation.kind;
+  cancelOperation();
+  view.busy = false;
+  view.saving = false;
+  if (kind === "test" || kind === "use") move({ test: { ok: false, text: w("operationTimeout"), bad: "" } });
+  else move({ wrong: w("operationTimeout"), cure: "again" });
+}
+function invalidateServiceResult() {
+  if (operation && ["test", "use"].includes(operation.kind)) cancelOperation();
+  view.saving = false;
+  view.test = null;
+  view.probeConsent = false;
+  const consent = document.getElementById("probe-consent"), detection = document.getElementById("detect-service");
+  if (consent) consent.checked = false;
+  if (detection) detection.disabled = true;
+  document.getElementById("got")?.remove();
+  document.querySelectorAll(".field.off").forEach((element) => element.classList.remove("off"));
+}
+const serviceDraftOpen = () => view.page === "service" || (view.page === "custom" || view.page === "model" && view.tab === "custom") && !!document.getElementById("c-url");
 // One key is all there is to give. note: why it is needed.
 function keyForm(who, note) {
   const field = el("input", { id: "key", type: "password", "aria-label": "API Key", placeholder: "API Key", autocomplete: "off", spellcheck: "false", value: view.key || "", disabled: view.busy });
@@ -408,8 +489,8 @@ function keyForm(who, note) {
   const send = () => {
     if (!ready()) return;
     view.key = field.value.trim();
-    tell("connect", { who, key: view.key, side: view.side });
     move({ busy: true });
+    beginOperation("connect", { who, key: view.key, side: view.side });
   };
   const button = go(w(view.busy ? "connecting" : "connect"), send, { id: "connect" });
   button.disabled = !ready();
@@ -460,8 +541,16 @@ function service() {
   // the key that is there already stays as long as the address leads to the same place; and some services want none
   const old = own && state.services.find((x) => x.id === view.id), kept = () => (old?.key && at(f.url || "") === at(old.url) ? "···· " + old.tail : "");
   const name = () => (f.name || "").trim() || called(f.url || "", old?.id);
+  f.format ??= old?.format || "responses";
+  f.key_header ??= old?.key_header || "";
+  f.max_output_tokens ??= old?.max_output_tokens ?? "";
+  f.effort ??= old?.effort || "none";
+  f.speech_protocol ??= old?.speech_protocol || "form";
+  f.backup ??= old?.backup || false;
+  const options = () => ({ format: f.format === "auto" ? null : f.format, key_header: f.key_header.trim(), max_output_tokens: f.max_output_tokens === "" ? null : Number(f.max_output_tokens), effort: f.effort, speech_protocol: f.speech_protocol, backup: !!f.backup });
+  const payload = () => ({ side, id: old?.id || "", name: name(), url: f.url.trim(), key: (f.key || "").trim(), model: f.model.trim(), full: now()?.find(([id]) => id === f.model.trim())?.[1], options: options() });
   // nothing but the name was changed: there is nothing to try
-  const renamed = () => old && !view.test && (f.url || "").trim() === old.url && !(f.key || "").trim() && (f.model || "").trim() === old[side] && name() !== old.name;
+  const renamed = () => false; // saving also preserves or updates the explicit protocol settings
   const act = () => {
     if (view.test === "run") return;
     f.model = meant(f.model || "");
@@ -471,26 +560,32 @@ function service() {
       return move({ page: view.up });
     }
     if (!full()) return;
-    const what = { side, id: old?.id || "", name: name(), url: f.url.trim(), key: (f.key || "").trim(), model: f.model.trim(), full: now()?.find(([id]) => id === f.model.trim())?.[1] };
-    if (view.test?.ok) return tell("use", what);
-    tell("test", what);
+    if (view.saving) return;
+    view.saving = true;
+    button.disabled = true;
+    button.textContent = w("saving");
+    beginOperation("use", payload(), 15000);
+  };
+  const detect = () => {
+    if (!full() || run || !view.probeConsent) return;
+    f.model = meant(f.model || "");
+    const what = payload();
     move({ test: "run" });
+    beginOperation("test", { ...what, confirmed: true }, 120000);
   };
   const button = go("", act, { id: "try" });
   const press = () => {
-    button.textContent = w(run ? "testing" : view.test?.ok ? "use" : renamed() ? "save" : "test");
-    button.disabled = run || !(full() || renamed());
+    button.textContent = w(view.saving ? "saving" : "saveUse");
+    button.disabled = run || view.saving || !(full() || renamed());
+    const detection = document.getElementById("detect-service");
+    if (detection) detection.disabled = run || !view.probeConsent || !full();
   };
   press();
   const input = {};
   const typed = (k) => {
     f[k] = k === "model" ? meant(input[k].value) : input[k].value;
     // whatever came of the last try is not about this any more
-    if (view.test && k !== "name") {
-      view.test = null;
-      document.getElementById("got")?.remove();
-      document.querySelectorAll(".field.off").forEach((e) => e.classList.remove("off"));
-    }
+    if (k !== "name") invalidateServiceResult();
     if (k === "url") input.key.placeholder = kept();
     if (k === "url" && own) input.name.placeholder = called(f.url, old?.id);
     press();
@@ -618,9 +713,21 @@ function service() {
   // an address that is there already, with its key
   setTimeout(() => m.isConnected && !typing() && ask());
   const form = el("div", { class: "form" }, line("url", w("url"), { placeholder: "https://" }), line("key", "API Key", { type: "password", placeholder: kept() }), model, own && line("name", w("label"), { placeholder: called(f.url || "", old?.id), maxlength: 40 }));
+  const selectOption = (key, label, choices) => el("label", {}, w(label), el("select", { id: "c-" + key, disabled: run, onchange: (event) => { f[key] = event.target.value; invalidateServiceResult(); } }, choices.map(([value, label]) => el("option", { value, selected: f[key] === value }, w(label)))));
+  const advanced = el("details", { class: "advanced", id: "service-advanced", open: !!view.advanced, ontoggle: (event) => { view.advanced = event.currentTarget.open; } }, el("summary", {}, w("advanced")),
+    side === "work" && selectOption("format", "protocol", [["responses", "Responses"], ["chat", "Chat Completions"], ["messages", "Anthropic Messages"], ["generate_content", "Gemini generateContent"], ["auto", "autoProtocol"]]),
+    side === "work" && selectOption("effort", "reasoning", [["none", "none"], ["minimal", "minimal"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]]),
+    side === "work" && el("label", {}, w("header"), el("input", { id: "c-key_header", value: f.key_header, placeholder: "api-key", disabled: run, oninput: (event) => { f.key_header = event.target.value; invalidateServiceResult(); } })),
+    side === "work" && el("label", {}, w("limit"), el("input", { id: "c-max_output_tokens", type: "number", min: "1", max: "4294967295", value: f.max_output_tokens, placeholder: w("noLimit"), disabled: run, oninput: (event) => { f.max_output_tokens = event.target.value; invalidateServiceResult(); } })),
+    side === "hear" && selectOption("speech_protocol", "speechProtocol", [["form", "formProtocol"], ["message", "messageProtocol"], ["asked", "askedProtocol"], ["line", "lineProtocol"], ["ali_line", "aliLineProtocol"], ["auto", "autoProtocol"]]),
+    el("label", {}, w("localBackup"), el("input", { id: "c-backup", type: "checkbox", checked: f.backup, disabled: run, onchange: (event) => { f.backup = event.target.checked; } })),
+    el("p", { class: "tiny" }, w("cloudFirst")));
+  const consent = el("label", { class: "probe-consent" }, el("input", { id: "probe-consent", type: "checkbox", checked: !!view.probeConsent, disabled: run, onchange: (event) => { view.probeConsent = event.target.checked; document.getElementById("detect-service").disabled = !view.probeConsent || !full(); } }), w("probeConsent"));
+  const detectButton = go(w(run ? "testing" : "detect"), detect, { id: "detect-service", class: "go plain", disabled: run || !view.probeConsent || !full() });
   known();
   return [
-    form,
+    speechStatus(),
+    el("div", { class: "service-fields" }, form, advanced, el("p", { class: "tiny" }, w("probeHint")), consent, detectButton),
     none,
     t && !run && el("p", { class: "got" + (t.ok ? "" : " no"), id: "got", role: "status" }, icon(t.ok ? "good" : "bad"), el("span", {}, t.text)),
     ...(view.sure === "drop" && old ? [
@@ -642,7 +749,7 @@ function gone(x) {
   });
   return then.length ? w("dropped")(then) : w("dropSure")(x.name);
 }
-const change = (x) => move({ page: "service", id: x.id, up: view.page, form: { url: x.url, key: "", model: x[view.side], name: x.name } });
+const change = (x) => move({ page: "service", id: x.id, up: view.page, form: { url: x.url, key: "", model: x[view.side], name: x.name, format: x.format, effort: x.effort, key_header: x.key_header || "", max_output_tokens: x.max_output_tokens ?? "", speech_protocol: x.speech_protocol, backup: x.backup } });
 function pick(side, x) {
   state.service[side] = last[side] = x.id;
   state[side] = "custom";
@@ -655,6 +762,11 @@ function pick(side, x) {
 const more = (tab) => w("more-" + (tab !== "gpt" ? "token" : owner("work", tab) || "api"));
 const speed = (tab) => state.rows.filter((r) => r.id === (tab === "gpt" ? "speed" : "speed-" + tab)).map((r) => choice(r, more(tab)));
 const precise = (tab) => state.rows.filter((r) => r.id === "precise-" + tab).map(explained);
+const relaySummaries = () => state.rows.filter((r) => r.id === "relay-summaries").map((r) => {
+  const option = el("div", { id: "relay-summaries-setting" }, choice(r), el("p", { class: "service-status-note", id: "relay-summaries-note" }, w("relay-summaries-note")));
+  option.querySelector('[role="group"]').setAttribute("aria-describedby", "relay-summaries-note");
+  return option;
+});
 // Those that are there, each with the model this side uses of it. A press changes to it; one that has no model for this side yet is asked for it first.
 const services = () => el("div", { class: "rows many", style: "margin-top:14px;background:none" }, state.services.map((x) => {
   const { side } = view, on = state.service[side] === x.id;
@@ -668,8 +780,8 @@ const any = () => !!state.work;
 const open = (side, more) => move({ page: "model", side, tab: tabOf(side), from: "home", ...more });
 // The browser opens at once. fresh: with another account than the last time.
 const login = (fresh, from) => {
-  tell("login", { fresh });
   move({ page: "login", from: from || view.from, busy: true, wrong: "", switching: fresh });
+  beginOperation("login", { fresh }, 120000);
 };
 const link = (side, who, from) => (who === "plan" ? login(false, from) : move({ page: who === "custom" ? "custom" : "key", side, who, from }));
 const langs = () => ({ id: "lang", name: "language", value: state.lang, options: [["zh", "中文"], ["en", "English"]] });
@@ -677,6 +789,44 @@ const langs = () => ({ id: "lang", name: "language", value: state.lang, options:
 // Where the ball is on each page: how large, how far down its middle. 0: not there.
 const BALL = { hello: [264, 226], first: [128, 112], hearing: [128, 112], login: [172, 200], mic: [172, 142], talk: [104, 100], ready: [264, 226], home: [108, 78] };
 
+const shortTaskTitle = (title) => { const chars = Array.from(String(title || "").replace(/\s+/g, " ").trim()); return chars.slice(0, 32).join("") + (chars.length > 32 ? "…" : ""); };
+function speechStatus() {
+  const status = state.speech_status || {}, smart = state.build?.variant === "B";
+  const count = Number.isFinite(Number(status.suspended)) ? Math.max(0, Math.trunc(Number(status.suspended))) : 0;
+  const title = shortTaskTitle(status.resume_name);
+  const shown = status.voice_error || status.paused || status.user_paused || status.pending || status.local_override || smart && (count || title);
+  const panel = el("div", { class: "speech-status", id: "speech-status", hidden: !shown });
+  panel.append(el("p", { id: "speech-error", role: status.voice_error ? "alert" : "status", hidden: !status.voice_error && !status.paused && !status.user_paused },
+    status.voice_error || (status.user_paused ? w("userPaused") : status.paused ? w("waitingSpeech") : "")));
+  panel.append(el("p", { id: "speech-local", class: "runtime-note", hidden: status.local_override !== true }, status.local_override === true ? w("localInUse") : ""));
+  panel.append(el("p", { id: "settings-pending", class: "runtime-note", role: "status", hidden: status.pending !== true }, status.pending === true ? w("settingsPending") : ""));
+  panel.append(el("p", { id: "saved-count", hidden: !smart || !count }, smart && count ? w("savedCount")(count) : ""));
+  panel.append(el("p", { id: "saved-title", class: "task-title", hidden: !smart || !title, title: String(status.resume_name || "").slice(0, 500) }, smart && title ? w(count ? "resumeTitle" : "currentTitle") + title : ""));
+  panel.append(el("div", { class: "speech-actions" },
+    text(w("listenAgain"), () => tell("resume-listening"), { id: "resume-listening", hidden: !status.voice_error && !status.paused && !status.user_paused }),
+    smart && count > 0 && title && text(w("resumeSaved"), () => tell("resume-saved", { expected_suspended: count, expected_resume_name: status.resume_name ?? null }), { id: "resume-saved", "aria-label": w("resumeSaved") + " " + title, disabled: !!status.voice_error || !!status.user_paused }),
+    smart && count > 0 && (view.sure === "clear-saved"
+      ? [el("span", {}, w("clearSavedSure")), text(w("cancel"), () => { view.sure = ""; updateSpeechStatus(); }, { id: "cancel-clear-saved" }), text(w("clear"), () => { tell("clear-saved", { confirmed: true, expected_suspended: count, expected_resume_name: status.resume_name ?? null }); view.sure = ""; updateSpeechStatus(); }, { id: "confirm-clear-saved" })]
+      : text(w("clearSaved"), () => { view.sure = "clear-saved"; updateSpeechStatus(); }, { id: "clear-saved" }))));
+  return panel;
+}
+function learnSpeechStatus(status) {
+  if (!state || !status) return;
+  const before = state.speech_status || {};
+  if (view.sure === "clear-saved" && (before.suspended !== status.suspended || before.resume_name !== status.resume_name)) view.sure = "";
+  state.speech_status = status;
+  updateSpeechStatus();
+}
+function updateSpeechStatus() {
+  const old = document.getElementById("speech-status");
+  if (old) old.replaceWith(speechStatus());
+  const card = document.getElementById("hear");
+  if (card?.classList.contains("card")) {
+    const label = card.querySelector("b"), detail = card.querySelector("small");
+    if (label) label.textContent = big("hear");
+    if (detail) detail.textContent = small("hear") || "\u00a0";
+  }
+}
 const PAGES = {
   hello: () => [
     space(330),
@@ -726,9 +876,11 @@ const PAGES = {
   ],
 
   home: () => {
-    const deaf = !state.hear, speaks = (row) => { if (deaf) { row.classList.add("dim"); row.inert = true; } return row; };
+    const deaf = !state.hear && state.speech_status?.local_override !== true, speaks = (row) => { if (deaf) { row.classList.add("dim"); row.inert = true; } return row; };
     return [
       space(90),
+      el("div", { class: "build-label", id: "build-variant" }, w(state.build?.variant === "B" ? "branchB" : "branchA")),
+      speechStatus(),
       el("div", { class: "said", role: "status" }, view.said && el("span", {}, view.said)),
       el("div", { class: "cards", style: "margin:2px 0 14px" }, ["work", "hear"].map((side) =>
         el("button", { class: "card" + (state[side] ? "" : " miss"), id: side, onclick: () => open(side) }, el("span", { class: "top" }, w(side), icon(side)), el("b", { class: big(side).length > 14 && "long" }, big(side)), el("small", {}, small(side) || "\u00a0")))),
@@ -840,6 +992,8 @@ const PAGES = {
     const change = () => move({ edit: true, key: "" });
     return [
       el("h1", {}, w(side)),
+      side === "hear" && speechStatus(),
+      side === "hear" && state.build?.variant === "B" && el("p", { class: "service-status-note", id: "smart-voice-rule" }, w("smartRule")),
       seg({ id: "tab", name: side, value: tab, options: TABS[side].map((x) => [x, x]), press: (tab) => {
         const who = owner(side, tab);
         // an address that was begun is still there when they come back from another tab
@@ -852,7 +1006,7 @@ const PAGES = {
         speed(tab)),
       tab === "custom" && (state.services.length ? services() : service()),
       // below the list and not in it: it does not move away when there are many
-      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows", style: "margin-top:-1px;position:relative" }, speed(tab), precise(tab)),
+      tab === "custom" && state.services.length > 0 && side === "work" && el("div", { class: "rows", style: "margin-top:-1px;position:relative" }, speed(tab), precise(tab), relaySummaries()),
       typing && keyForm(tab, side === "hear" && state.work === "plan" && !state.hear && w("needKey")),
       ["api", "deepseek"].includes(tab) && !typing && el("div", { class: "rows", style: "margin-top:14px;border-top-color:transparent" },
         account(side, tab, "API Key", "···· " + acc(side, tab).tail + (side === "hear" && state.work === tab ? "  ·  " + w("shared") : ""), change, change), side === "work" && [speed(tab), precise(tab)]),
@@ -931,8 +1085,8 @@ function move(to) {
     if (!fits(view.was, clean(view.text))) return view.sure || move({ sure: "give-up" });
     keep(view.was, clean(view.text));
   } else if (other) view.at = document.querySelector(".lines")?.scrollTop || 0;
-  if (!to.linked && ((from === "login" && view.busy && other) || (view.test === "run" && (other || to.test === null)))) tell("cancel");
-  if (other) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", edit: false, form: {}, test: null, names: null, linked: false };
+  if (!to.linked && (other || view.test === "run" && to.test === null)) cancelOperation();
+  if (other) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", edit: false, form: {}, test: null, names: null, linked: false, probeConsent: false, saving: false, advanced: false };
   view.grab = false;
   if (other) view.pick = false;
   if (other) document.getElementById("page").classList.toggle("back", BACK[from]?.() === to.page);
@@ -963,6 +1117,7 @@ function draw(other) {
   late = 0;
   const page = document.getElementById("page"), ball = document.getElementById("ball"), focus = document.activeElement?.id, before = Object.fromEntries([...document.querySelectorAll(".thumb")].map((t) => [t.id, t.style.transform])), at = document.querySelector(".many,#pop,.lines,#long")?.scrollTop, was = !!document.getElementById("pop");
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  page.dataset.page = view.page;
   const back = BACK[view.page]?.(), skip = view.setup && SKIP[view.page];
   page.replaceChildren(el("header", {}, back ? el("button", { class: "ico", "aria-label": w("back"), id: "back", onclick: () => move({ page: back }) }, icon("back")) : el("span"), skip && text(w("skip"), () => move({ page: skip }), { id: "skip" })), ...PAGES[view.page]().flat().filter(Boolean));
   document.querySelectorAll(".tip").forEach(place);
@@ -1055,10 +1210,13 @@ function wide(l) {
 // --- what the program says ---
 
 function learn(s) {
+  const before = state?.speech_status || {}, after = s.speech_status || {};
+  if (view.sure === "clear-saved" && (before.suspended !== after.suspended || before.resume_name !== after.resume_name)) view.sure = "";
   state = s;
   for (const side of ["work", "hear"]) last[side] = s.service[side] || last[side];
 }
 const SAYS = {
+  "speech-status"(m) { learnSpeechStatus(m.status); },
   // everything there is to show; sent at the start and after every change
   state(m) {
     const start = !state;
@@ -1072,10 +1230,13 @@ const SAYS = {
     const typing = document.activeElement?.tagName === "INPUT" || view.page === "pref";
     if (view.setup) return typing || draw();
     if (!any() && !["key", "custom", "login"].includes(view.page)) return move({ page: "first", setup: true });
-    typing || draw();
+    (typing || serviceDraftOpen()) || draw();
+    updateSpeechStatus();
   },
   // m.side: what the account was connected for
   connected(m) {
+    if (!finishOperation(m, ["connect", "login", "use"])) return;
+    view.saving = false;
     const side = m.side;
     learn(m.state);
     if (side === "work" && !state.hear) return move({ page: "hearing", linked: true });
@@ -1089,11 +1250,11 @@ const SAYS = {
   unsaved: () => sent?.text && view.page !== "pref" && move({ page: "pref", ...sent }),
   // cure, after signing in: again, or other: with another account
   failed(m) {
-    if (view.busy) move({ busy: false, wrong: m.why, cure: m.cure });
+    if (finishOperation(m, ["connect", "login"])) move({ busy: false, wrong: m.why, cure: m.cure });
   },
   // what came of trying the user's own service. bad: the line that is to blame, if it is one of them
   tested(m) {
-    if (view.test === "run") move({ test: { ok: m.ok, text: m.text, bad: m.bad } });
+    if (finishOperation(m, ["test", "use"])) { view.saving = false; move({ test: { ok: m.ok, text: m.text, bad: m.bad } }); }
   },
   // the models the user's own service has; n: which question this answers
   models(m) {
@@ -1104,7 +1265,7 @@ const SAYS = {
   // what the services call their models now
   full(m) {
     for (const x of m.services) Object.assign(state.services.find((y) => y.id === x.id) || {}, { full: x.full });
-    if (["home", "model", "custom"].includes(view.page) && document.activeElement?.tagName !== "INPUT") draw();
+    if (!serviceDraftOpen() && ["home", "model", "custom"].includes(view.page) && document.activeElement?.tagName !== "INPUT") draw();
   },
   pasted(m) {
     if (document.getElementById("key") && !view.busy) move({ key: m.text, wrong: "" });

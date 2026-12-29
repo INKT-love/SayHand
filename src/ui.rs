@@ -68,6 +68,11 @@ pub struct Face {
     pub mic: bool,
     /// There is nobody who could write down what is said.
     pub typed_only: bool,
+    pub paused: bool,
+    pub voice_error: Option<String>,
+    pub pending_task: bool,
+    pub suspended: usize,
+    pub resume_name: Option<String>,
     /// What the user has to confirm.
     pub question: Option<String>,
     /// The connection is gone, and it waits before it tries again.
@@ -87,6 +92,8 @@ pub enum Front {
     Face(Face),
     /// A few words for the user. They go away by themselves.
     Note(String),
+    /// The latest recognized utterance, replacing its earlier partial result; empty: clear it.
+    Transcript(String),
     /// Something is wrong that the user can do something about; None: not any more.
     Trouble(Option<Trouble>),
 }
@@ -125,6 +132,13 @@ pub fn front(f: Front) {
 
 pub fn note(text: &str) {
     front(Front::Note(text.into()));
+}
+
+/// Display only: keep a bounded tail of the recognition result, without sending or recording it again.
+pub fn transcript(text: &str) {
+    if has_front() {
+        front(Front::Transcript(tail(text, 120).split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
 }
 
 #[macro_export]

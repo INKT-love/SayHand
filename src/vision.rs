@@ -7,7 +7,7 @@ use crate::config::{Api, Provider};
 use crate::executor::{Closer, Seen};
 use crate::fast::{Fast, is_fast};
 use crate::frame::{FULL, Frame};
-use crate::ledger::{Hold, token_cost};
+use crate::ledger::{Hold, reported_cost, token_cost};
 use crate::memory::{self, Change};
 use crate::conversation::{Answer, Line, ONCE, as_sent, post};
 use crate::prompts::{Case, Prompts};
@@ -32,6 +32,10 @@ pub struct Before {
 }
 
 pub enum ModelEv {
+    /// Local preparation is over. Only now can the service be slow.
+    Prepared(Instant),
+    /// The local replay would exceed the budget. No HTTP request was sent.
+    HistoryRebuild,
     /// Target coordinates are known; the rest of the arguments may still be streaming.
     Aim { x: i32, y: i32 },
     /// A mark or an answer as far as it has arrived.
@@ -97,6 +101,8 @@ pub struct Link {
 
 #[derive(Clone)]
 pub struct Ask {
+    /// Correlate client preparation, transport and the first actual desktop step.
+    pub id: u64,
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
     /// Where on it the last press went, if it may have missed: that place gets a small red cross, only for the model.
@@ -131,14 +137,14 @@ impl Ask {
 
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
+        Self { id: 0, frame: None, cross: None, back: vec![], text, marks, views: vec![], film: None, think: false, plain: false, size: (1920, 1080), scale: 1.0, link: None, open: false }
     }
 }
 
 /// The longest silence of a request before the connection counts as dead: thinking makes none of it visible.
 const SILENT: Duration = Duration::from_secs(12);
 const SILENT_THINKING: Duration = Duration::from_secs(60);
-/// Nobody waits longer than this for a second look: then the place stays as it was.
+/// After this deadline an unverified target is returned without pressing.
 const SECOND_LOOK: Duration = Duration::from_millis(3500);
 /// Whether something was meant for us is known after about half a second. Whoever takes so much longer is asked again.
 const MEANT: Duration = Duration::from_millis(2000);
@@ -290,6 +296,12 @@ impl Reader {
         if ty == "response.output_item.added" {
             if e["item"]["type"] == "function_call" {
                 let s = |k: &str| e["item"][k].as_str().unwrap_or("").to_string();
+                // Retransmitting metadata must not create another action from the same item.
+                if let Some(item) = e["item"]["id"].as_str().filter(|s| !s.is_empty())
+                    && (self.calls.iter().any(|c| c.item == item) || self.lists.iter().any(|l| l.item == item))
+                {
+                    return Ok(());
+                }
                 if s("name") == ACT {
                     self.lists.push(List { item: s("id"), call: s("call_id"), ..List::default() });
                     return Ok(());
@@ -378,6 +390,10 @@ impl Reader {
         if !c.sent {
             let read = Action::from_fields(&c.name, f).or_else(|| lenient.then(|| Action::mended(&c.name, f))?);
             match read.filter(|a| !lenient || *a != Action::LookCloser { part: None }) {
+                // Aiming is speculative. A press needs the description and size even if the
+                // service put x/y first. In an act list, finished closes just THIS step.
+                Some(ref a) if !finished && (a.presses() || a.grabs())
+                    && !(f.contains_key("target") && f.contains_key("small")) => {}
                 // these have no fields, so only trust them once their (empty) arguments are complete
                 Some(action) if finished || !matches!(action, Action::Done | Action::LookCloser { .. } | Action::Release | Action::Remember) => {
                     c.sent = true;
@@ -635,7 +651,7 @@ impl Vision {
             // the strict address is for functions, and what it may not like here would count against it everywhere
             let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
             let r: Value = self.send_by(&usual, body).await?.json().await?;
-            hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "meant": true, "usage": r["usage"]}));
+            self.book_cost(hold,&self.provider.model,"",&r["usage"],json!({"model": self.provider.model, "meant": true, "usage": r["usage"]}));
             says_yes(&r).context("回答既不是“是”也不是“否”")
         };
         tokio::time::timeout(MEANT, ask).await.map_err(|_| "超时".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
@@ -743,7 +759,19 @@ impl Vision {
         if plan {
             info["worth"] = json!(worth);
         }
-        hold.settle(if plan { 0.0 } else { worth }, info);
+        self.book_cost(hold,model,tier,&r["usage"],info);
+    }
+
+    /// A local endpoint may be free or a paid relay. Without explicit prices or reported usage, record that its cost is unknown.
+    fn estimate_unreported(&self) -> bool {
+        let local=reqwest::Url::parse(&self.provider.url).ok().is_some_and(|url|url.host_str().is_some_and(|host|
+            host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[',']']).parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_loopback())));
+        !local || [&self.provider.price.input,&self.provider.price.cached,&self.provider.price.written,&self.provider.price.output].into_iter().any(|price|*price>0.0)
+    }
+
+    fn book_cost(&self, hold: Hold, model: &str, tier: &str, usage: &Value, info: Value) -> f64 {
+        let reported=if self.auth.plan().is_some() { Some(0.0) } else { reported_cost(model,&self.provider.price,tier,usage) };
+        hold.settle_known(reported,self.estimate_unreported(),info)
     }
 
     /// Ask a question that is answered piece by piece, let `see` have every piece, and return what stands at the end of the answer.
@@ -776,7 +804,7 @@ impl Vision {
         let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
             "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
         let r = self.whole_answer(body).await?;
-        hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
+        self.book_cost(hold,&self.provider.model,"",&r["usage"],json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
         let called = |name: &str| r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == name);
         let Some(call) = called("point") else {
             return if called("not_here").is_some() { Ok(None) } else { bail!("no clear answer") };
@@ -791,9 +819,11 @@ impl Vision {
         let at = action.point().unwrap_or_default();
         let (seen, entry) = self.look(whole, frame, at, &target.what, holds).await;
         looked.lock().unwrap().push(entry);
-        target.gone = seen == Seen::NotThere;
+        target.small = true;
+        target.gone = !matches!(seen, Seen::At(_));
         let to = if let Seen::At(to) = seen { to } else { at };
-        ModelEv::Call { action: action.with_points(|_| to), call, target: Some(target) }
+        // A crop describes the grab handle only, never the drop destination.
+        ModelEv::Call { action: action.moved_to(to), call, target: Some(target) }
     }
 
     /// For the executor, which looks at a place just before it presses it.
@@ -821,7 +851,8 @@ impl Vision {
         let t0 = Instant::now();
         let (near, quality) = (whole.near(at), self.quality);
         // what each answer says, and what went wrong
-        let (mut votes, mut trouble) = (SecondLook::new(at), vec![]);
+        let attempts = self.provider.second_look_times;
+        let (mut votes, mut trouble) = (SecondLook::for_frame(at, &whole), vec![]);
         let asking = async {
             let part = near.clone();
             let picture = match tokio::task::spawn_blocking(move || part.jpeg(&frame, quality).map(|j| url(&j))).await {
@@ -847,18 +878,21 @@ impl Vision {
             false
         };
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
-        let to = votes.pick(agreed.as_ref().is_ok_and(|ok| *ok));
+        let confirmed = agreed.as_ref().is_ok_and(|ok| *ok);
+        let to = votes.pick(confirmed);
         let (over, failed) = (agreed.is_ok(), trouble.len());
         let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);
         }
+        let verified = votes.accepted(attempts, confirmed, &whole, to);
         let seen = match () {
             // who did not answer has not said so
             _ if over && votes.missed > votes.said.len() + failed => Seen::NotThere,
-            _ if votes.said.is_empty() => Seen::Unclear,
+            _ if !verified => Seen::Unclear,
             _ => Seen::At(to),
         };
+        entry["result"] = json!(match seen { Seen::NotThere => "absent", Seen::Unclear => "uncertain", Seen::At(_) => "verified" });
         (seen, entry)
     }
 
@@ -924,8 +958,19 @@ impl Vision {
         // if the tier is refused, the same goes out again at once without it. Not if it goes on from an answer: with an error that is forgotten
         let mut spare = a.link.as_ref().filter(|l| hurried && l.from.is_none() && self.fast().unsure()).map(|l| (l.conn, body.clone()));
         let (mut server, mut headers) = (None, None);
+        if a.id != 0 { on(*size, ModelEv::Prepared(Instant::now())); }
         let mut pieces = match &a.link {
-            Some(l) => Pieces::Line(self.line.as_ref().context("长连接不可用")?.ask(l.conn, body, l.from.as_ref().map(|p| p.lane.as_str()))?),
+            Some(l) => {
+                let result = self.line.as_ref().context("长连接不可用")?.ask_with_id(l.conn, body, l.from.as_ref().map(|p| p.lane.as_str()), a.id);
+                match result {
+                    Ok(answer) => Pieces::Line(answer),
+                    Err(e) if e.is::<crate::conversation::HistoryRebuild>() => {
+                        hold.unsent();
+                        return Ok(ModelEv::HistoryRebuild);
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
             None => {
                 if let Some(input) = body["input"].as_array_mut() {
                     input.iter_mut().for_each(as_sent);
@@ -966,15 +1011,26 @@ impl Vision {
                     // the plan does not say which tier it used, so its worth is reckoned by the one asked for
                     let paid = if self.auth.plan().is_some() { &self.provider.tier } else { &tier };
                     let (u, worth) = (&r["usage"], token_cost(&self.provider.model, &self.provider.price, paid, &r["usage"]));
-                    let usd = if self.auth.plan().is_some() { 0.0 } else { worth };
-                    let usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
+                    let mut usd = if self.auth.plan().is_some() { 0.0 } else { worth };
+                    let mut usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
                         "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server});
+                    // A line can be a WS session or an HTTP replay. The latter has
+                    // separate times from the HTTP worker. Never log provider-supplied fields.
+                    if a.link.is_some() {
+                        usage["first_internal_event_ms"] = usage["headers_ms"].take();
+                        let trace = &r["transport"];
+                        if self.provider.api != Api::OpenAi && trace["id"].as_u64() == Some(a.id) {
+                            for k in ["request_bytes", "history_bytes", "history_items", "headers_ms", "first_event_ms", "prepare_ms"] {
+                                if let Some(value) = trace[k].as_u64() { usage[k] = json!(value); }
+                            }
+                        }
+                    }
                     if let Some(h) = hold.take() {
-                        let mut info = json!({"model": self.provider.model, "tier": tier, "usage": usage});
+                        let mut info = json!({"id": a.id, "model": self.provider.model, "tier": tier, "usage": usage, "estimated": u["cost"].as_f64().is_none()});
                         if self.auth.plan().is_some() {
                             info["worth"] = json!(worth);
                         }
-                        h.settle(usd, info);
+                        usd=self.book_cost(h,&self.provider.model,paid,u,info);
                     }
                     if ty != "response.completed" {
                         self.told(&r["error"])?;
@@ -1019,13 +1075,13 @@ impl Vision {
                     let read = reader.feed(&e, &mut |e| came.push(e));
                     for e in came {
                         let small = match &e {
-                            ModelEv::Call { action, target: Some(t), .. } => t.small | (rows && row.close(action.point(), size.0)) | in_menu_bar(&t.what),
+                            ModelEv::Call { action, target: Some(t), .. } => t.small | (rows && (row.close(action.point(), size.0) | tiny_control(&t.what))) | in_menu_bar(&t.what),
                             _ => false,
                         };
                         match (e, twice.as_ref().filter(|_| small)) {
-                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..times).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
-                            {
+                            (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f))) => {
+                                // A failed reservation leaves an empty vote, never permission to click.
+                                let h = hold.as_ref().map(|h| (0..times).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).unwrap_or_default();
                                 later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
                             }
                             // the pointer is on its way to the step before
@@ -1046,15 +1102,33 @@ struct SecondLook {
     at: (i32, i32),
     said: Vec<(i32, i32)>,
     missed: usize,
+    tolerance: (i32, i32),
 }
 
 impl SecondLook {
+    #[cfg(test)]
     fn new(at: (i32, i32)) -> Self {
-        Self { at, said: vec![], missed: 0 }
+        Self { at, said: vec![], missed: 0, tolerance: (AGREE, AGREE) }
     }
 
-    fn near_by(a: (i32, i32), b: (i32, i32)) -> bool {
-        (a.0 - b.0).abs() <= AGREE && (a.1 - b.1).abs() <= AGREE
+    fn for_frame(at: (i32, i32), whole: &Whole) -> Self {
+        let axis = |sent: u32, screen: u32| (4.0 * whole.scale * sent as f64 / screen.max(1) as f64).round().clamp(1., AGREE as f64) as i32;
+        let tolerance = (axis(whole.sent.0, whole.screen.0), axis(whole.sent.1, whole.screen.1));
+        Self { at, said: vec![], missed: 0, tolerance }
+    }
+
+    fn near_by(&self, a: (i32, i32), b: (i32, i32)) -> bool {
+        a.0.abs_diff(b.0) <= self.tolerance.0 as u32 && a.1.abs_diff(b.1) <= self.tolerance.1 as u32
+    }
+
+    /// In one-vote mode allow a useful correction. With several independent
+    /// looks, require agreement. A jump across rows needs a fresh screen.
+    fn accepted(&self, attempts: usize, agreed: bool, whole: &Whole, to: (i32, i32)) -> bool {
+        if self.said.is_empty() || !agreed && attempts != 1 { return false; }
+        let pixels = |d: u32, native: u32, sent: u32| d as f64 * native as f64 / sent.max(1) as f64;
+        let dx = pixels(to.0.abs_diff(self.at.0), whole.screen.0, whole.sent.0);
+        let dy = pixels(to.1.abs_diff(self.at.1), whole.screen.1, whole.sent.1);
+        dx.max(dy) <= 64.0 * whole.scale.max(1.0)
     }
 
     /// Records one answer; true once two looks (including the first) agree on a point.
@@ -1063,11 +1137,11 @@ impl SecondLook {
             self.missed += 1;
             return false;
         };
-        if Self::near_by(to, self.at) {
+        if self.near_by(to, self.at) {
             self.said = vec![to];
             return true;
         }
-        if let Some(o) = self.said.iter().find(|o| Self::near_by(**o, to)) {
+        if let Some(o) = self.said.iter().find(|o| self.near_by(**o, to)) {
             self.said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
             return true;
         }
@@ -1082,6 +1156,13 @@ impl SecondLook {
         }
         self.said.iter().copied().min_by_key(|p| (p.0 - self.at.0).abs() + (p.1 - self.at.1).abs()).unwrap_or(self.at)
     }
+}
+
+/// A few narrow controls that are often labelled as ordinary buttons.
+fn tiny_control(what: &str) -> bool {
+    let w = what.to_ascii_lowercase();
+    ["复选框", "单选框", "小叉", "下拉箭头", "关闭图标", "微调按钮", "更多图标", "三点菜单", "checkbox", "radio button", "chevron", "close icon", "ellipsis menu"]
+        .iter().any(|part| w.contains(part))
 }
 
 /// A word in the menu bar at the top of a window. The model does not call it small, and often lands on the one beside it.
@@ -1218,6 +1299,49 @@ mod tests {
     }
 
     #[test]
+    fn stream_order_cannot_lose_a_narrow_target_or_duplicate_a_press() {
+        let fields = [r#""target":"save""#, r#""small":true"#, r#""x":10"#, r#""y":20"#];
+        for i in 0..4 {
+            for j in (0..4).filter(|n| *n != i) {
+                for k in (0..4).filter(|n| ![i, j].contains(n)) {
+                    let order = [i, j, k, 6 - i - j - k];
+                    let input = format!(r#"{{"steps":[{{"do":"click",{}}}]}}"#, order.map(|n| fields[n]).join(","));
+                    for parts in [vec![input.as_str()], input.split_inclusive(',').collect(), input.as_bytes().chunks(1).map(|p| std::str::from_utf8(p).unwrap()).collect()] {
+                        let mut r = Reader::lenient();
+                        let mut sent = vec![];
+                        let mut on = |e| match e {
+                            ModelEv::Aim { x: 10, y: 20 } => sent.push("aim"),
+                            ModelEv::Call { action: Action::Click { x: 10, y: 20 }, target: Some(t), .. } if t.small && t.what == "save" => sent.push("press"),
+                            ModelEv::Coming => {}
+                            _ => panic!("lost target metadata, order {order:?}"),
+                        };
+                        let event = json!({"type":"response.output_item.added","item":{"type":"function_call","name":ACT,"id":"i","call_id":"c"}});
+                        for _ in 0..2 { r.feed(&event, &mut on).unwrap(); }
+                        for d in parts { r.feed(&json!({"type":"response.function_call_arguments.delta","item_id":"i","delta":d}), &mut on).unwrap(); }
+                        r.feed(&json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":input}), &mut on).unwrap();
+                        assert_eq!(sent, ["aim","press"]);
+                        assert_eq!(r.lists.len(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_targets_require_local_agreement_in_display_pixels() {
+        let w = Whole { screen: (3840,2160), sent: (1722,966), scale: 1., limit: crate::crops::Limit::Known };
+        let mut v = SecondLook::for_frame((350,250), &w);
+        assert!(!v.take(Some((356,250))), "six sent pixels span a 12px icon");
+        assert!(!v.accepted(3, false, &w, v.pick(false)));
+        assert!(v.take(Some((357,250))));
+        assert!(v.accepted(3, true, &w, v.pick(true)));
+        let mut far = SecondLook::for_frame((350,250), &w);
+        far.take(Some((450,250)));
+        assert!(!far.accepted(1, false, &w, far.pick(false)), "moving across a row needs a new look");
+        assert!(tiny_control("关闭图标") && tiny_control("Save Checkbox") && !tiny_control("确认保存"));
+    }
+
+    #[test]
     fn a_click_is_aimed_before_it_is_complete() {
         let out = read(&[("scroll", r#"{"x":10,"y":20,"direction":"down","notches":3}"#)], 4);
         assert_eq!(out, ["aim 10,20", "scroll(10, 20, down, 3)"]);
@@ -1341,6 +1465,18 @@ mod tests {
     use crate::fast::Why;
     use crate::ledger::Ledger;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_cloud_or_explicitly_priced_local_calls_estimate_missing_usage() {
+        let mut vision=Vision { http:client().unwrap(),auth:Auth::Key(crate::key::Key::fake("synthetic-only")),provider:Provider { api:Api::Custom,url:"https://gateway.example/v1".into(),..Provider::default() },quality:85,prompts:Arc::default(),case:Case::default(),line:None };
+        assert!(vision.estimate_unreported());
+        for url in ["http://localhost:11434/v1","http://127.0.0.1:1234/v1","http://[::1]:1234/v1"] {
+            vision.provider.url=url.into();
+            assert!(!vision.estimate_unreported(),"{url} may be a free local model");
+        }
+        vision.provider.price.input=0.5;
+        assert!(vision.estimate_unreported(),"a paid local relay can opt in with its actual prices");
+    }
 
     #[test]
     fn asked_plainly_it_does_not_think() {

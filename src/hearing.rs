@@ -135,6 +135,22 @@ fn places(written: &str, model: &str) -> Result<Vec<(Way, String)>, BadAddress> 
     })
 }
 
+/// A protocol chosen by the user, without probing, speech synthesis or any network request.
+/// `auto` means that only an already cached successful probe may be used by the caller.
+pub fn configured(written: &str, model: &str, protocol: &str) -> Result<Option<Heard>, String> {
+    let way = match protocol.trim() {
+        "" | "auto" => return Ok(None),
+        "form" => Way::Form, "message" => Way::Message, "asked" => Way::Asked,
+        "line" => Way::Line, "ali_line" => Way::AliLine,
+        _ => return Err(t("未知的转写协议", "Unknown transcription protocol").into()),
+    };
+    let choices = places(written, model).map_err(|e| format!("{e:?}"))?;
+    let found = choices.iter().find(|(w, _)| *w == way)
+        .or_else(|| matches!(way, Way::Line | Way::AliLine).then(|| choices.iter().find(|(w, _)| matches!(w, Way::Line | Way::AliLine))).flatten());
+    let address = found.map(|(_, address)| address.clone()).ok_or_else(|| t("地址与所选转写协议不匹配，请填写对应端点", "The URL does not match the selected transcription protocol; enter its endpoint").to_string())?;
+    Ok(Some(Heard { address, way, ms: 0 }))
+}
+
 // ---- a whole recording ----
 
 const WRITE_DOWN: &str = "把这段录音里说的话逐字写下来。只写说了什么，不翻译，不回答，不加别的。一句话都没有，就什么也不写。";
@@ -150,7 +166,11 @@ pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, a
         r = r.header("Authorization", a);
     }
     let r = match way {
-        Way::Form => r.header("Content-Type", transcriber::FORM).body(transcriber::form(&[("model", model)], &file)),
+        Way::Form => {
+            let native = reqwest::Url::parse(address).is_ok_and(|u| u.path().trim_end_matches('/').ends_with("/tools/asr"));
+            let fields = if native { vec![] } else { vec![("model", model)] };
+            r.header("Content-Type", transcriber::FORM).body(transcriber::form(&fields, &file))
+        }
         Way::Message => {
             let data = format!("data:audio/wav;base64,{}", BASE64.encode(file));
             r.json(&json!({"model": model, "stream": false, "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data}}]}]}))
@@ -210,8 +230,12 @@ impl Open {
     }
 
     pub fn request(&self, auth: Option<&HeaderValue>) -> Result<Request> {
-        let more = if self.way == Way::AliLine { format!("model={}", self.model.trim()) } else { "intent=transcription".into() };
-        let mut r = format!("{}?{more}", self.address).into_client_request()?;
+        let mut url = reqwest::Url::parse(&self.address)?;
+        let replaced = if self.way == Way::AliLine { "model" } else { "intent" };
+        let query = url.query_pairs().filter(|(key, _)| key != replaced).map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<Vec<_>>();
+        url.set_query(None);
+        url.query_pairs_mut().extend_pairs(query).append_pair(replaced, if self.way == Way::AliLine { self.model.trim() } else { "transcription" });
+        let mut r = url.as_str().into_client_request()?;
         if let Some(a) = auth {
             r.headers_mut().insert("Authorization", a.clone());
         }
@@ -362,6 +386,24 @@ pub async fn probe(http: &reqwest::Client, written: &str, model: &str, auth: Opt
     tried(http, written, model, auth, &s).await
 }
 
+/// An explicitly authorized sample test of exactly the manually selected protocol and endpoint.
+pub async fn probe_configured(http: &reqwest::Client, written: &str, model: &str, protocol: &str, auth: Option<&Auth>) -> Result<Heard, Refusal> {
+    let Some(mut heard) = configured(written, model, protocol).map_err(Refusal::Other)? else {
+        return probe(http, written, model, auth).await;
+    };
+    let lang = t(Lang::Zh, Lang::En);
+    let sentence = tokio::task::spawn_blocking(move || sentence(lang)).await.map_err(|e| Refusal::Other(e.to_string()))?;
+    let header = match auth { Some(auth) => Some(auth.header().await.map_err(|e| Refusal::Other(auth.redact(&format!("{e:#}"))))?), None => None };
+    let answer = tokio::time::timeout(PATIENCE, one(http, heard.way, &heard.address, model, header.as_ref(), &sentence.sound)).await
+        .map_err(|_| Refusal::Other(t("回答超时；处理结果未知，未自动重试", "Timed out; the outcome is unknown and was not retried").into()))?;
+    let (text, ms) = answer.map_err(|error| match (error, auth) {
+        (Refusal::Other(error), Some(auth)) => Refusal::Other(auth.redact(&error)), (error, _) => error,
+    })?;
+    if !sentence.text.is_empty() && !same(sentence.text, &text) { return Err(Refusal::Deaf) }
+    heard.ms = ms;
+    Ok(heard)
+}
+
 async fn tried(http: &reqwest::Client, written: &str, model: &str, auth: Option<&Auth>, s: &Sentence) -> Result<Heard, Refusal> {
     let model = model.trim();
     let header = match auth {
@@ -375,12 +417,12 @@ async fn tried(http: &reqwest::Client, written: &str, model: &str, auth: Option<
     let mut worst = Refusal::NotAnApi;
     for (way, address) in places(written, model).map_err(Refusal::Address)? {
         let went = tokio::time::timeout(PATIENCE, one(http, way, &address, model, header.as_ref(), &s.sound)).await;
-        let r = match went.unwrap_or_else(|_| Err(Refusal::Other(t("回答超时", "the answer took too long").into()))) {
+        let r = match went.map_err(|_| Refusal::Other(t("回答超时；处理结果未知，未自动重试", "Timed out; the outcome is unknown and was not retried").into()))? {
             Ok((text, ms)) if s.text.is_empty() || same(s.text, &text) => return Ok(Heard { address, way, ms }),
             Ok(_) => Refusal::Deaf,
             Err(r) => redact(r),
         };
-        if matches!(r, Refusal::Unreachable | Refusal::Money) {
+        if matches!(r, Refusal::Unreachable | Refusal::Money | Refusal::Key | Refusal::Busy) {
             return Err(r);
         }
         if r.weight() > worst.weight() {
@@ -401,22 +443,16 @@ async fn one(http: &reqwest::Client, way: Way, address: &str, model: &str, auth:
         return Open { way, address: address.into(), model: model.into() }.say(auth, sound).await;
     }
     let t0 = Instant::now();
-    let mut again = true;
-    loop {
-        let (status, text) = match ask(http, way, address, model, auth, sound).await {
+    let (status, text) = match ask(http, way, address, model, auth, sound).await {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()) => return Err(Refusal::Unreachable),
             Err(e) => return Err(Refusal::Other(format!("{e:#}"))),
-        };
-        if status.is_success() {
+    };
+    if status.is_success() {
             let words = serde_json::from_str(&text).ok().as_ref().and_then(words).ok_or(Refusal::NotAnApi)?;
             return Ok((words, t0.elapsed().as_millis() as u64));
-        }
-        match meaning(status.as_u16(), &text).unwrap_or(Refusal::Other(text)) {
-            Refusal::Busy if std::mem::take(&mut again) => tokio::time::sleep(Duration::from_secs(2)).await,
-            r => return Err(r),
-        }
     }
+    Err(meaning(status.as_u16(), &text).unwrap_or(Refusal::Other(text)))
 }
 
 #[cfg(test)]

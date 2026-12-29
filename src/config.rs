@@ -113,7 +113,7 @@ impl Lang {
 }
 
 section!(App { language: Language = Language::Auto, proxy: String = String::new() });
-section!(Memory { keep_days: u32 = 7 });
+section!(Memory { keep_days: u32 = 7, relay_summaries: bool = false });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
@@ -200,6 +200,11 @@ const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 lines!(ProviderLines {
     api: String,
+    #[serde(alias = "endpoint")]
+    #[serde(deserialize_with = "optional_format")]
+    format: crate::wire::Format,
+    key_header: String,
+    max_output_tokens: u32,
     /// Only in files of an earlier version. It means nothing any more.
     #[allow(dead_code)]
     preset: String,
@@ -230,7 +235,20 @@ lines!(ProviderLines {
     service: String,
 });
 
-lines!(ServiceLines { name: String, url: String, key_env: String, model: String, speech_model: String });
+lines!(ServiceLines {
+    name: String, url: String, key_env: String, model: String, speech_model: String,
+    #[serde(alias = "endpoint", deserialize_with = "optional_format")]
+    format: crate::wire::Format,
+    key_header: String, max_output_tokens: u32, effort: String, speech_protocol: String, backup: bool
+});
+
+fn optional_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::wire::Format>, D::Error> {
+    let value = Option::<String>::deserialize(d)?;
+    match value.as_deref().map(str::trim) {
+        None | Some("" | "auto") => Ok(None),
+        Some(value) => serde_json::from_value(serde_json::Value::String(value.into())).map(Some).map_err(serde::de::Error::custom),
+    }
+}
 
 lines!(HearLines {
     /// The name of an ear, or "none". Not there: that of the same maker as the model, or whoever there is a key for.
@@ -244,6 +262,9 @@ lines!(HearLines {
 pub struct Provider {
     pub name: String,
     pub api: Api,
+    pub format: Option<crate::wire::Format>,
+    pub key_header: Option<String>,
+    pub max_output_tokens: Option<u32>,
     pub auth: AuthMode,
     pub model: String,
     pub effort: String,
@@ -299,16 +320,16 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
+                name: s(OPENAI), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             // where it is and what it is called has to be entered
             Api::Custom => Self {
-                name: s(CUSTOM), api, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
+                name: s(CUSTOM), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
                 url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
         }
@@ -361,7 +382,7 @@ pub struct Live {
     pub apps: std::sync::Arc<Vec<String>>,
 }
 
-lines!(TranscribeLines { model: String, streaming_model: String, streaming_delay: String, url: String, key_env: String, languages: Vec<String>, keywords: Vec<String>, usd_per_hour: f64, streaming_usd_per_hour: f64, service: String });
+lines!(TranscribeLines { model: String, streaming_model: String, streaming_delay: String, url: String, key_env: String, languages: Vec<String>, keywords: Vec<String>, usd_per_hour: f64, streaming_usd_per_hour: f64, service: String, speech_protocol: String });
 
 /// Turns speech into text.
 #[derive(Clone, Debug)]
@@ -380,6 +401,14 @@ pub struct Transcribe {
     /// How long it waits for more before it is sure of a word.
     pub streaming_delay: String,
     pub streaming_usd_per_hour: f64,
+    pub speech_protocol: String,
+}
+
+impl Transcribe {
+    /// A user-selected protocol needs no cloud sample or discovery request.
+    pub fn manual_hearing(&self) -> Result<Option<crate::hearing::Heard>, String> {
+        crate::hearing::configured(&self.url, &self.model, &self.speech_protocol)
+    }
 }
 
 section!(Budget { daily_usd: f64 = 0.0, total_usd: f64 = 0.0 });
@@ -430,6 +459,11 @@ pub struct Config {
     /// The .env file that may hold keys.
     #[serde(skip)]
     pub env_file: std::path::PathBuf,
+    /// The actual file loaded, including a custom CLI filename; speech repair must reload this file.
+    #[serde(skip)]
+    pub settings_file: std::path::PathBuf,
+    #[serde(skip)]
+    pub local_speech: Option<String>,
 }
 
 impl Config {
@@ -472,7 +506,14 @@ impl Config {
             .map(|(id, l)| {
                 let s = |x: &Option<String>| x.as_deref().unwrap_or_default().trim().to_string();
                 let key_env = Some(s(&l.key_env)).filter(|k| !k.is_empty()).unwrap_or(Service::key_name(id));
-                Service { id: id.clone(), name: Some(s(&l.name)).filter(|n| !n.is_empty()).unwrap_or(id.clone()), url: s(&l.url), key_env, model: s(&l.model), speech_model: s(&l.speech_model) }
+                Service {
+                    id: id.clone(), name: Some(s(&l.name)).filter(|n| !n.is_empty()).unwrap_or(id.clone()),
+                    url: s(&l.url), key_env, model: s(&l.model), speech_model: s(&l.speech_model),
+                    format: l.format, key_header: l.key_header.clone().filter(|h| !h.trim().is_empty()),
+                    max_output_tokens: l.max_output_tokens.filter(|v| *v > 0), effort: s(&l.effort),
+                    speech_protocol: Some(s(&l.speech_protocol)).filter(|v| !v.is_empty()).unwrap_or("auto".into()),
+                    backup: l.backup.unwrap_or(false),
+                }
             })
             .collect()
     }
@@ -490,11 +531,11 @@ impl Config {
         let mut found = vec![];
         for (_, l) in self.providers.iter_mut().filter(|(n, l)| n.trim().eq_ignore_ascii_case(CUSTOM) && l.api.as_deref().is_none_or(|a| a == CUSTOM) && !is(&l.service) && is(&l.url)) {
             l.service = Some(CUSTOM.into());
-            found.push((CUSTOM, ServiceLines { url: l.url.clone(), model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_CUSTOM_KEY".into())), ..ServiceLines::default() }));
+            found.push((CUSTOM, ServiceLines { url: l.url.clone(), model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_CUSTOM_KEY".into())), format: l.format, key_header: l.key_header.clone(), max_output_tokens: l.max_output_tokens, effort: l.effort.clone(), ..ServiceLines::default() }));
         }
         for (_, l) in self.transcribe.iter_mut().filter(|(n, l)| Ear::named(n) == Some(Ear::Custom) && !is(&l.service) && is(&l.url)) {
             l.service = Some(CUSTOM_EAR.into());
-            found.push((CUSTOM_EAR, ServiceLines { url: l.url.clone(), speech_model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_HEAR_KEY".into())), ..ServiceLines::default() }));
+            found.push((CUSTOM_EAR, ServiceLines { url: l.url.clone(), speech_model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_HEAR_KEY".into())), speech_protocol: l.speech_protocol.clone(), ..ServiceLines::default() }));
         }
         for (id, l) in found {
             self.services.entry(id.into()).or_insert(l);
@@ -514,11 +555,33 @@ impl Config {
         Self::parse(include_str!("../defaults/settings.toml"), None).and_then(|c| c.settle(None)).expect("the settings that come with the program")
     }
 
+    #[cfg(test)]
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::parse(text, None)?.settle(None)
+    }
+
     /// `provider`, `auth`: what the command line says, whatever is in the file.
     pub fn load(path: &Path, provider: Option<&str>, auth: Option<AuthMode>) -> Result<Self> {
         let text = read_text(path)?;
-        let c = Self::parse(&text, provider).and_then(|c| c.settle(auth)).map(|c| Self { own: own_lines(&text), ..c });
+        let c = Self::parse(&text, provider).and_then(|c| c.settle(auth)).map(|c| Self { own: own_lines(&text), settings_file: path.to_owned(), ..c });
         c.or_else(|e| bail!("{}\n{}", path.display(), e.trim_end()))
+    }
+
+    /// This is a process-only choice; the user's cloud profiles are left as written.
+    pub fn use_local_speech(&mut self, id: &str) -> Result<()> {
+        let service = self.services().into_iter().find(|s| s.id == id && s.backup && s.speech_protocol == "form")
+            .ok_or_else(|| anyhow::anyhow!("没有匹配的本地备用听写服务"))?;
+        let url = reqwest::Url::parse(&service.url)?;
+        if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]")) || url.port().is_none() || service.speech_model.is_empty() {
+            bail!("本地听写仅使用明确选择的本机备用服务");
+        }
+        let always = self.always();
+        self.transcribe.retain(|name, _| Ear::named(name) != Some(Ear::Custom));
+        self.transcribe.insert(CUSTOM.into(), TranscribeLines { service: Some(id.into()), ..Default::default() });
+        self.hear.by = Some(CUSTOM.into());
+        self.heard_by(Some(Ear::Custom), always);
+        self.local_speech = Some(id.into());
+        self.check().map_err(anyhow::Error::msg)
     }
 
     /// What the file leaves open is as the program is delivered, which is not in everything the same for every provider.
@@ -614,6 +677,8 @@ impl Config {
         let (base, mut l) = (Provider::of(api), found.map(|f| f.1.clone()).unwrap_or_default());
         if let Some(s) = self.service(&format!("provider.{name}"), l.service.as_deref().filter(|_| api == Api::Custom))? {
             (l.url, l.model, l.key_env) = (Some(s.url), Some(s.model), Some(s.key_env));
+            (l.format, l.key_header, l.max_output_tokens) = (s.format, s.key_header, s.max_output_tokens);
+            if !s.effort.is_empty() { l.effort = Some(s.effort); }
         }
         if api == Api::OpenAi && l.speed.is_some() {
             return Err(format!("[provider.{name}] speed 不用于 {OPENAI}，快慢用 tier = \"{FAST}\" 或 \"{STANDARD}\""));
@@ -628,6 +693,8 @@ impl Config {
         Ok(Provider {
             name: if own { found.map_or(name, |f| f.0).trim().into() } else { api.name().into() },
             api,
+            format: l.format, key_header: l.key_header.filter(|s| !s.trim().is_empty()),
+            max_output_tokens: l.max_output_tokens,
             auth: l.auth.unwrap_or(base.auth),
             model: l.model.unwrap_or(base.model),
             effort: l.effort.unwrap_or(base.effort),
@@ -659,12 +726,17 @@ impl Config {
     /// whatever it is told: 300 of 312 times it did nothing but wipe, and was asked once more for the rest. DeepSeek is used to doing one after
     /// the other.
     pub fn wipes_along(&self) -> bool {
-        self.provider.api == Api::OpenAi
+        self.provider.api == Api::OpenAi || self.responses_actions()
+    }
+
+    /// Restrict this faster tool contract to explicitly configured Responses profiles.
+    fn responses_actions(&self) -> bool {
+        self.provider.api == Api::Custom && self.provider.format == Some(crate::wire::Format::Responses)
     }
 
     /// What a step opens or loads is looked at early. DeepSeek waits in a way of its own.
     pub fn looks_early(&self) -> bool {
-        self.provider.api == Api::OpenAi
+        self.provider.api == Api::OpenAi || self.responses_actions()
     }
 
     /// So long it may take after a step that opens or loads something until the first change is to be seen. What comes later than that is noticed
@@ -673,6 +745,7 @@ impl Config {
         let soon = Duration::from_millis(self.screen.first_change_ms);
         match self.provider.api {
             Api::OpenAi => None,
+            _ if self.responses_actions() => None,
             _ if self.provider.one_by_one() => Some(soon.max(FIRST_LOOK)),
             _ => Some(soon),
         }
@@ -715,6 +788,7 @@ impl Config {
         let mut l = self.transcribe.iter().find(|(n, _)| Ear::named(n) == Some(ear)).map(|(_, l)| l.clone()).unwrap_or_default();
         if let Some(s) = self.service("transcribe.custom", l.service.as_deref().filter(|_| ear == Ear::Custom))? {
             (l.url, l.model, l.key_env) = (Some(s.url), Some(s.speech_model), Some(s.key_env));
+            l.speech_protocol = Some(s.speech_protocol);
         }
         let api = match ear {
             Ear::OpenAi => Api::OpenAi,
@@ -742,6 +816,7 @@ impl Config {
             streaming_model: l.streaming_model.unwrap_or(streaming.into()).trim().into(),
             streaming_delay: l.streaming_delay.unwrap_or("low".into()),
             streaming_usd_per_hour: l.streaming_usd_per_hour.unwrap_or(1.02),
+            speech_protocol: l.speech_protocol.unwrap_or("auto".into()),
         })
     }
 
@@ -773,8 +848,17 @@ impl Config {
             if !Service::may_be(&s.id) {
                 return Err(format!("[service.{}] 的名称只能由英文字母、数字和下划线组成；显示的名称写在 name 里", s.id));
             }
+            let address = s.url.strip_prefix("wss://").map(|r| format!("https://{r}")).unwrap_or_else(|| s.url.clone());
+            crate::wire::base(&address).map_err(|_| format!("[service.{}] 地址无效，不得包含凭据", s.id))?;
+            s.validate().map_err(|e| format!("[service.{}] {e}", s.id))?;
             if let Some(o) = services[..i].iter().find(|o| o.key_env.eq_ignore_ascii_case(&s.key_env) && !o.is_at(&s.url)) {
                 return Err(format!("[service.{}] 和 [service.{}] 地址不同，不能共用 {}", o.id, s.id, s.key_env));
+            }
+        }
+        crate::services::validate_options(b.key_header.as_deref(), b.max_output_tokens, &b.effort)?;
+        if let Some(to) = transcriber.as_ref() {
+            if !["", "auto", "form", "message", "asked", "line", "ali_line"].contains(&to.speech_protocol.as_str()) {
+                return Err("听写协议应为 auto、form、message、asked、line 或 ali_line".into());
             }
         }
         for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", transcriber.as_ref().map_or(&b.key_env, |t| &t.key_env))] {
@@ -1359,5 +1443,77 @@ mod tests {
         assert_eq!(own["provider.openai.note"], "changed");
         let own = own_lines("[service.secret_example]\nurl = \"https://secret.example\"\n[provider.custom]\nservice = \"secret_example\"\n");
         assert_eq!(serde_json::Value::from(own), serde_json::json!({"service": "changed", "provider.custom.service": "changed"}));
+    }
+}
+
+
+#[cfg(test)]
+mod manual_service_tests {
+    use super::*;
+
+    #[test]
+    fn manual_work_options_preserve_the_precise_clicking_and_speed_controls() {
+        let cfg = Config::from_text(r#"
+[model]
+provider = "custom"
+[provider.custom]
+service = "gateway"
+precise = true
+speed = "fast"
+[hear]
+by = "deepseek"
+[service.gateway]
+url = "https://gateway.example/v1"
+model = "gpt-6.1-sol"
+format = "responses"
+key_header = "api-key"
+max_output_tokens = 8192
+effort = "low"
+"#).unwrap();
+        assert_eq!(cfg.provider.format, Some(crate::wire::Format::Responses));
+        assert_eq!((cfg.provider.model.as_str(), cfg.provider.effort.as_str()), ("gpt-6.1-sol", "low"));
+        assert_eq!((cfg.provider.key_header.as_deref(), cfg.provider.max_output_tokens), (Some("api-key"), Some(8192)));
+        assert!(cfg.provider.precise && cfg.provider.pace == Pace::Fast);
+        assert_eq!(cfg.ear, Some(Ear::DeepSeek));
+    }
+
+    #[test]
+    fn speech_is_independent_and_a_local_backup_is_only_listed() {
+        let cfg = Config::from_text(r#"
+[hear]
+by = "custom"
+always = true
+[transcribe.custom]
+service = "cloud_voice"
+[service.cloud_voice]
+url = "https://speech.example/v1"
+speech_model = "speech-cloud"
+speech_protocol = "form"
+[service.local_voice]
+url = "http://127.0.0.1:18769/v1"
+speech_model = "sensevoice-int8-zh-en"
+speech_protocol = "form"
+backup = true
+"#).unwrap();
+        let to = cfg.transcriber().unwrap().unwrap();
+        assert_eq!((to.api, to.speech_protocol.as_str(), to.model.as_str()), (Api::Custom, "form", "speech-cloud"));
+        assert_eq!(to.manual_hearing().unwrap().unwrap().way, crate::hearing::Way::Form);
+        assert_eq!(cfg.provider.model, Provider::default().model);
+        let local = cfg.services().into_iter().find(|s| s.id == "local_voice").unwrap();
+        assert!(local.backup && local.local());
+        let off = Config::from_text("[hear]\nby='none'\nalways=false\n").unwrap();
+        assert!(off.transcriber().unwrap().is_none() && !off.always());
+    }
+
+    #[test]
+    fn manual_options_validate_without_discovery_or_credentials() {
+        let with = |fields: &str| Config::from_text(&format!("[service.manual]\nurl='https://gateway.example/v1'\nmodel='m'\n{fields}\n"));
+        assert!(with("format='auto'\nmax_output_tokens=0").unwrap().services()[0].format.is_none());
+        assert_eq!(with("format='chat_completions'").unwrap().services()[0].format, Some(crate::wire::Format::Chat));
+        assert_eq!(with("format='gemini'").unwrap().services()[0].format, Some(crate::wire::Format::GenerateContent));
+        for fields in ["key_header='Host'", "key_header='bad header'", "effort='pretend'", "speech_protocol='unknown'"] {
+            assert!(with(fields).is_err(), "{fields}");
+        }
+        assert!(Config::from_text("[service.manual]\nurl='https://name:secret@gateway.example/v1'\nmodel='m'").is_err());
     }
 }

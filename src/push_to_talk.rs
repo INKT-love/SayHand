@@ -202,7 +202,7 @@ impl Agent {
         if !down {
             return;
         }
-        let Some(transcriber) = transcriber.clone() else { return };
+        if transcriber.is_none() { return; }
         self.off = false;
         if self.session.is_none() {
             self.open_session();
@@ -210,6 +210,9 @@ impl Agent {
                 return;
             }
         }
+        // An explicit recovery may have loaded a different speech service.
+        let Hearing::Held(Some(transcriber)) = &self.hearing else { return };
+        let transcriber = transcriber.clone();
         let ((held, let_go), tx, so_far) = (oneshot::channel(), self.tx.clone(), self.tx.clone());
         let (source, ledger, log, by) = (self.opts.source.clone(), self.ledger.clone(), self.log.clone(), transcriber.clone());
         self.write_down(transcriber, Some(held), move |id| async move {
@@ -217,18 +220,20 @@ impl Agent {
             let coming = { let to = so_far.clone(); move |more| drop(to.send(Ev::Speaks(id, more))) };
             let so_far = move |s: SoFar| if !s.words.is_empty() { drop(so_far.send(Ev::SoFar(id, s))) };
             let words = async {
-                let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
+                let Some(line) = by.along(&ledger) else {
+                    return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await.map(Some)
+                        .map_err(|error| ui::t(format!("转写失败：{error}"), format!("Could not write it down: {error}")));
+                };
                 // word by word, so whoever goes on speaking is heard anyway
                 let said = line.write(sound, move |words| so_far(SoFar { words, ended: Instant::now(), more: false })).await;
-                by.went_along(said.is_ok());
                 match said {
                     Ok(s) => {
                         log.ev("written_along", json!({"ms": s.ms, "seconds": s.seconds, "text": log.private(&s.text), "before": s.before.map(|b| log.private(&b))}));
-                        Some(s.text)
+                        Ok(Some(s.text))
                     }
                     Err(e) => {
                         log.ev("written_along", json!({"error": format!("{e:#}")}));
-                        None
+                        Err(ui::t("转写失败：流式转写未完成；未自动重传录音，请检查服务后重新说话。", "Could not write it down: streaming transcription did not complete; the recording was not resubmitted. Check the service and speak again.").into())
                     }
                 }
             };
@@ -237,13 +242,15 @@ impl Agent {
             let (r, words) = tokio::select! {
                 r = &mut recorded => {
                     let r = r?;
-                    let words = if r.is_ok() { words.await } else { None };
+                    let words = if r.is_ok() { words.await } else { Ok(None) };
                     (r, words)
                 }
-                // it failed, so the whole recording is written down later
-                w = &mut words => (recorded.await?, w),
+                w = &mut words => match w {
+                    Err(error) => return Some(Err(error)),
+                    Ok(words) => (recorded.await?, Ok(words)),
+                },
             };
-            Some(r.map(|sound| (sound, words.filter(|t| !t.is_empty()))))
+            Some(r.and_then(|sound| words.map(|words| (sound, words))))
         });
     }
 
@@ -294,6 +301,7 @@ impl Agent {
     }
 
     pub(super) fn talk_begins(&mut self, typed: bool, held: Option<oneshot::Sender<()>>, words: Option<Result<String, String>>) -> u64 {
+        if !typed && self.talks.is_empty() { ui::transcript(""); }
         let (id, now) = (self.next_id(), Instant::now());
         self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), ended: now, more: false, passed: String::new(), stop: None });
         id
@@ -308,24 +316,25 @@ impl Agent {
         let sound = sound(id);
         self.last_voice = since;
         self.log.ev("talk", json!({"id": id}));
-        let (tx, ledger, log, again) = (self.tx.clone(), self.ledger.clone(), self.log.clone(), self.unwritten.take());
+        let (tx, ledger, log) = (self.tx.clone(), self.ledger.clone(), self.log.clone());
+        self.unwritten = None;
         let key = keys::pretty(&self.cfg.hotkeys.talk);
         tokio::spawn(async move {
             let (words, left) = match sound.await {
-                // not wanted any more, but what was left from before still is
-                None => (Err(String::new()), again),
-                Some(Err(e)) => (Err(e), again),
+                None => (Err(String::new()), None),
+                Some(Err(e)) => (Err(e), None),
+                Some(Ok((_, Some(words)))) if words.is_empty() => (Err(ui::t("未识别出文字", "No words recognized").into()), None),
                 Some(Ok((_, Some(words)))) => (Ok(words), None),
                 Some(Ok((sound, None))) => {
                     let (spoken, silent) = (transcriber::speaks(&sound), audio::peak(&sound) == 0.0);
-                    match again.filter(|_| !spoken).or_else(|| spoken.then(|| Arc::new(sound))) {
+                    match spoken.then(|| Arc::new(sound)) {
                         None if since.elapsed() < TAP + TAIL => (Err(ui::t(format!("录音过短，请按住 {key} 说完再松开"), format!("Too short. Hold {key} while you speak"))), None),
                         None if silent => (Err(ui::t(NO_SOUND.0, NO_SOUND.1).into()), None),
                         None => (Err(ui::t(concat!("未检测到语音，可用 ", env!("CARGO_PKG_NAME"), " mic 检查麦克风"), concat!("Nothing heard. ", env!("CARGO_PKG_NAME"), " mic checks the microphone")).into()), None),
                         Some(sound) => match transcriber.write_down(&sound, &ledger, &log).await {
                             Ok(t) if t.is_empty() => (Err(ui::t("未识别出文字", "No words recognized").into()), None),
                             Ok(t) => (Ok(t), None),
-                            Err(e) => (Err(ui::t(format!("转写失败：{e}\n  录音已保留，短按 {key} 重试"), format!("Could not write it down: {e}\n  The recording is kept. Tap {key} to try again"))), Some(sound)),
+                            Err(e) => (Err(ui::t(format!("转写失败：{e}\n  未自动重传录音，请检查服务后重新说话"), format!("Could not write it down: {e}\n  The recording was not resubmitted. Check the service and speak again"))), None),
                         },
                     }
                 }
@@ -336,7 +345,9 @@ impl Agent {
 
     /// The key is held, and this much is written down.
     pub(super) fn on_so_far(&mut self, id: u64, s: SoFar) {
+        let first = self.talks.front().is_some_and(|t| t.id == id);
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id && t.words.is_none()) else { return };
+        if first && !t.typed { ui::transcript(&s.words); }
         t.stop = rest(&s.words, &t.passed).is_some_and(phrases::ends_in_stop).then_some(s.ended);
         (t.so_far, t.ended, t.more) = (s.words, s.ended, s.more);
         self.last_voice = Instant::now();
@@ -361,6 +372,10 @@ impl Agent {
     fn follow(&mut self) {
         // what answers a question is no new wish: see `alone`
         if self.session.is_none() || self.confirm.is_some() {
+            return;
+        }
+        if self.talks.front().is_some_and(|t| t.passed.is_empty() && self.needs_final_interjection(&t.so_far)) {
+            // Do not start the insertion twice (partial and final transcription).
             return;
         }
         let (paused, idle) = (self.paused.map(|(t, _)| t), self.acting.is_none());
@@ -526,11 +541,16 @@ impl Agent {
     }
 
     pub(super) fn on_written(&mut self, id: u64, words: Result<String, String>, left: Unwritten) {
-        if left.is_some() {
-            self.unwritten = left;
-        }
         // stopped in the meantime
-        let Some(t) = self.talks.iter_mut().find(|t| t.id == id) else { return };
+        if !self.talks.iter().any(|t| t.id == id) { return; }
+        if let Err(error) = &words
+            && (error.starts_with("转写失败：") || error.starts_with("Could not write it down:"))
+        {
+            self.on_transcription_failed(error);
+            return;
+        }
+        drop(left);
+        let t = self.talks.iter_mut().find(|t| t.id == id).unwrap();
         (t.held, t.words) = (None, Some(words));
         self.pass_on();
     }
@@ -562,6 +582,10 @@ impl Agent {
             match t.words {
                 Some(Ok(words)) => {
                     say!("{}：{words}", if t.typed { "输入" } else { "语音" });
+                    if !t.typed { ui::transcript(&words); }
+                    // Only a submitted line or newly completed recording is
+                    // authority to move on from an unconfirmed Live rewrite.
+                    self.explicit_transcript_input(&words);
                     self.on_said(&words, t.since, &t.passed);
                 }
                 Some(Err(why)) => {
@@ -581,6 +605,7 @@ impl Agent {
             }
         }
         // the next one may have begun already
+        if let Some(t) = self.talks.front().filter(|t| !t.typed && !t.so_far.is_empty()) { ui::transcript(&t.so_far); }
         self.follow();
     }
 
@@ -645,6 +670,7 @@ impl Agent {
             say!("■ 已停止");
             return self.stop_task(SAID_STOP);
         }
+        if passed.is_empty() && !answers && !unseen && self.on_interjection(words, since, now, false) { return; }
         let over = !answers && phrases::is_finished(words) && self.acting.is_none();
         if over && !self.teaching() {
             return self.stop_task("用户结束");
@@ -679,6 +705,7 @@ impl Agent {
             self.answer(false, "not confirmed: the user was saying something else when the question came up");
         }
         self.go_on_again();
+        if !over && !answers && !unseen && self.local_app(words, true) { return; }
         self.ask_quick(false);
         if over {
             // whether the marks can go now is for the model to say

@@ -186,7 +186,8 @@ impl Reading {
     pub fn take(&mut self, v: &Value) -> Vec<Value> {
         let choice = &v["choices"][0];
         if let Some(u) = [&v["usage"], &choice["usage"]].into_iter().find(|u| u.is_object()) {
-            self.usage = usage(u);
+            // Counters may arrive in separate chunks; an empty tail must not erase earlier billing data.
+            grow(&mut self.usage,u,"");
         }
         let mut out = vec![];
         for (k, piece) in choice["delta"].as_object().into_iter().flatten() {
@@ -248,7 +249,7 @@ impl Reading {
                 a => object(a).to_string(),
             });
         }
-        let end = End { id: self.id.clone(), calls, text, kept: vec![Value::Object(kept)], usage: self.usage.take(), bad };
+        let end = End { id: self.id.clone(), calls, text, kept: vec![Value::Object(kept)], usage: usage(&self.usage.take()), bad };
         out.extend(end.told());
         out
     }
@@ -263,8 +264,8 @@ fn usage(u: &Value) -> Value {
     let n = |v: &Value| v.as_u64();
     let (p, c) = (&u["prompt_tokens_details"], &u["completion_tokens_details"]);
     let cached = [&p["cached_tokens"], &u["prompt_cache_hit_tokens"], &u["cached_tokens"]].into_iter().find_map(n).unwrap_or(0);
-    let mut out = json!({"input_tokens": n(&u["prompt_tokens"]).unwrap_or(0), "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": n(&p["cache_write_tokens"]).unwrap_or(0)},
-        "output_tokens": n(&u["completion_tokens"]).unwrap_or(0), "output_tokens_details": {"reasoning_tokens": n(&c["reasoning_tokens"]).unwrap_or(0)}});
+    let mut out = json!({"input_tokens": n(&u["prompt_tokens"]), "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": n(&p["cache_write_tokens"]).unwrap_or(0)},
+        "output_tokens": n(&u["completion_tokens"]), "output_tokens_details": {"reasoning_tokens": n(&c["reasoning_tokens"]).unwrap_or(0)}});
     if u["cost"].is_number() {
         out["cost"] = u["cost"].clone();
     }

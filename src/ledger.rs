@@ -42,7 +42,7 @@ pub fn deepseek_is_busy(t: DateTime<Utc>) -> bool {
 
 /// What the user wrote down counts first. A model nobody knows the price of is counted as the dearest one.
 fn price(model: &str, own: &Price) -> [f64; 4] {
-    if own.input > 0.0 || own.output > 0.0 {
+    if [own.input,own.cached,own.written,own.output].into_iter().any(|price|price>0.0) {
         return [own.input, own.cached, own.written, own.output];
     }
     known(model).unwrap_or([8.0, 0.4, 10.0, 40.0])
@@ -54,15 +54,23 @@ fn tier_factor(tier: &str) -> f64 {
 
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
     // some say themselves what it has cost
-    if let Some(usd) = usage["cost"].as_f64() {
+    if let Some(usd) = usage["cost"].as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
         return usd;
     }
-    let n = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let n = |v: &Value| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(0.0);
     let d = &usage["input_tokens_details"];
     let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
     let p = price(model, own);
-    let plain = n(&usage["input_tokens"]) - cached - write;
+    let plain = (n(&usage["input_tokens"]) - cached - write).max(0.0);
     (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]) * p[3]) / 1e6 * tier_factor(tier)
+}
+
+/// Missing counters are not an explicit zero. A service may instead report a final price, including a genuine free response.
+pub fn reported_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> Option<f64> {
+    let valid = |v:&Value| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+    if valid(&usage["cost"]) || valid(&usage["input_tokens"]) && valid(&usage["output_tokens"]) {
+        Some(token_cost(model,own,tier,usage))
+    } else { None }
 }
 
 /// About 3700 input tokens with a screenshot, 500 without; used until the real usage arrives.
@@ -233,6 +241,24 @@ impl Hold {
         self.ledger.hold(model, tier, images)
     }
 
+    /// Local refusal before dispatch: unlike a network cancellation, there is no possible charge.
+    pub fn unsent(mut self) {
+        self.ledger.inner.lock().unwrap().held -= self.est;
+        self.settled = true;
+    }
+
+    /// A completed call without billing data keeps its reservation as an estimate. Local unpriced services remain explicitly unknown.
+    pub fn settle_known(self, reported: Option<f64>, estimate_unknown: bool, mut info: Value) -> f64 {
+        let reported=reported.filter(|n| n.is_finite() && *n >= 0.0);
+        let usd=if self.ledger.plan { 0.0 } else { reported.unwrap_or(if estimate_unknown { self.est } else { 0.0 }) };
+        if reported.is_none() {
+            info["estimated"]=json!(true);
+            if !estimate_unknown && !self.ledger.plan { info["cost_unknown"]=json!(true); }
+        }
+        self.settle(usd,info);
+        usd
+    }
+
     pub fn settle(mut self, usd: f64, info: Value) {
         self.settled = true;
         self.ledger.inner.lock().unwrap().held -= self.est;
@@ -252,6 +278,57 @@ impl Drop for Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreported_cloud_usage_keeps_its_estimate_and_eventually_blocks_more_calls() {
+        let p=std::env::temp_dir().join(format!("sayhand-ledger-unknown-{}.jsonl",std::process::id()));
+        let _=std::fs::remove_file(&p);
+        let own=Price { input:2.0,cached:0.5,written:2.0,output:10.0 };
+        let one=estimate("synthetic-cloud-model",&own,"",1);
+        let l=Ledger::open(&p,Budget { daily_usd:one*2.5,total_usd:0.0 },own.clone()).unwrap();
+        for usage in [Value::Null,json!({})] {
+            let hold=l.hold("synthetic-cloud-model","",1).unwrap();
+            let actual=hold.settle_known(reported_cost("synthetic-cloud-model",&own,"",&usage),true,json!({"usage":usage}));
+            assert!((actual-one).abs()<1e-12);
+        }
+        assert!(l.hold("synthetic-cloud-model","",1).is_none(),"successful answers without usage must still consume the budget");
+        assert!((l.spent().0-2.0*one).abs()<1e-12);
+        for line in std::fs::read_to_string(&p).unwrap().lines() {
+            let record:Value=serde_json::from_str(line).unwrap();
+            assert_eq!(record["info"]["estimated"],true);
+            assert!(record["info"]["cancelled"].is_null(),"a completed unknown-cost response is not a cancelled request");
+        }
+        drop(l);
+        let _=std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn explicit_free_costs_real_usage_and_local_unknown_costs_remain_distinct() {
+        let own=Price { input:2.0,cached:1.0,written:0.0,output:10.0 };
+        for usage in [json!({"cost":0}),json!({"input_tokens":0,"output_tokens":0})] {
+            assert_eq!(reported_cost("synthetic-model",&own,"",&usage),Some(0.0));
+        }
+        let real=json!({"input_tokens":3000,"output_tokens":100,"input_tokens_details":{"cached_tokens":1000}});
+        assert_eq!(reported_cost("synthetic-model",&own,"",&real),Some(0.006));
+        assert_eq!(reported_cost("synthetic-model",&own,"",&json!({"cost":0.123})),Some(0.123));
+        for usage in [json!({"cost":-1}),json!({"input_tokens":5}),json!({"input_tokens":-2,"output_tokens":1})] {
+            assert!(reported_cost("synthetic-model",&own,"",&usage).is_none());
+        }
+        let cache_only=Price { cached:1.0,..Price::default() };
+        assert_eq!(token_cost("synthetic-model",&cache_only,"",&real),0.001,"explicit zero input/output prices stay zero when only cache reads have a price");
+        let p=std::env::temp_dir().join(format!("sayhand-ledger-local-unknown-{}.jsonl",std::process::id()));
+        let _=std::fs::remove_file(&p);
+        let l=Ledger::open(&p,Budget::default(),own).unwrap();
+        assert_eq!(l.hold("synthetic-local-model","",1).unwrap().settle_known(None,false,json!({})),0.0);
+        assert_eq!(l.hold("synthetic-local-model","",1).unwrap().settle_known(Some(0.0),true,json!({})),0.0);
+        assert_eq!(l.clone().on_plan(true).hold("synthetic-model","",1).unwrap().settle_known(None,true,json!({})),0.0,"a subscription never gains a cash estimate");
+        let records=std::fs::read_to_string(&p).unwrap().lines().map(|line|serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        assert_eq!(records[0]["info"]["cost_unknown"],true);
+        assert!(records[1]["info"]["cost_unknown"].is_null());
+        assert_eq!(l.spent().0,0.0);
+        drop(l);
+        let _=std::fs::remove_file(p);
+    }
 
     #[test]
     fn cost_formula() {

@@ -57,9 +57,18 @@ pub struct Found {
     pub line: bool,
     /// How long an answer takes: see `pace`.
     pub ms: u64,
+    /// Overrides used by the explicit capability check. Earlier automatic caches deserialize unchanged.
+    #[serde(default)]
+    pub options: wire::Options,
 }
 
 impl Found {
+    pub fn matches(&self, options: &wire::Options) -> bool { self.options == *options }
+
+    pub fn service_with(&self, options: &wire::Options) -> Working {
+        Working::new(&self.address, options.apply(self.manner.clone()), (self.places, self.large), self.thinks, self.ms)
+    }
+    #[cfg(test)]
     pub fn service(&self) -> Working {
         Working::new(&self.address, self.manner.clone(), (self.places, self.large), self.thinks, self.ms)
     }
@@ -141,6 +150,8 @@ pub enum Refusal {
     NotAnApi,
     /// It is there, but has written down something else than what was said.
     Deaf,
+    /// A request may have been processed or billed. No other format, parameter or picture is tried after this.
+    Uncertain(String),
     /// In the words of the service.
     Other(String),
 }
@@ -165,6 +176,7 @@ impl Refusal {
             Self::Unreachable => s(t("连不上", "Can’t connect")),
             Self::NotAnApi => s(t("这个地址上没有找到能用的接口", "No usable API was found at this address")),
             Self::Deaf => s(t("能连上，但没听出字来", "It answers, but didn’t understand the test recording")),
+            Self::Uncertain(e) => format!("{}{}",t("结果或扣费未知，检测已停止且未重试：", "The outcome or charge is unknown; checking stopped without retrying: "),words(e).chars().take(SHOWN).collect::<String>()),
             Self::Other(e) => {
                 let e = words(e);
                 let cut: String = e.chars().take(SHOWN).collect();
@@ -179,7 +191,7 @@ impl Refusal {
             Self::Address(BadAddress::Secret | BadAddress::Open | BadAddress::Unreadable) | Self::Unreachable | Self::NotAnApi => "url",
             Self::Key => "key",
             Self::NoModel(_) | Self::Blind | Self::NoHands | Self::Deaf => "model",
-            Self::Money | Self::Busy | Self::Other(_) => "",
+            Self::Money | Self::Busy | Self::Uncertain(_) | Self::Other(_) => "",
         }
     }
 
@@ -195,12 +207,13 @@ impl Refusal {
             Self::Blind => 6,
             Self::Money | Self::Address(_) => 7,
             Self::NoModel(_) => 8,
+            Self::Uncertain(_) => 9,
         }
     }
 
     /// Whatever other address is tried, it would be the same.
     fn settles(&self) -> bool {
-        matches!(self, Self::Unreachable | Self::Money | Self::NoModel(_) | Self::Address(_))
+        matches!(self, Self::Unreachable | Self::Money | Self::Busy | Self::Uncertain(_) | Self::NoModel(_) | Self::Address(_))
     }
 }
 
@@ -237,6 +250,18 @@ enum Fail {
     Broken(String),
     /// Enough of it.
     TooOften,
+}
+
+impl Fail {
+    fn refusal(self) -> Refusal {
+        match self {
+            Self::Away=>Refusal::Unreachable,
+            Self::Strange=>Refusal::NotAnApi,
+            Self::TooOften=>too_often(),
+            Self::Broken(error)=>meaning(200,&error).unwrap_or(Refusal::Uncertain(error)),
+            Self::Status(status,error)=>meaning(status,&error).unwrap_or_else(||if matches!(status,400|422) { Refusal::Other(error) } else { Refusal::Uncertain(format!("HTTP {status}: {error}")) }),
+        }
+    }
 }
 
 /// An answer to the question with the blocks.
@@ -346,6 +371,7 @@ fn ways(format: Format, address: &str, model: &str) -> Vec<(Depth, &'static str)
         Format::Messages => vec![(Depth::Thinking, ""), (Depth::Effort, "low")],
         Format::Responses => vec![(Depth::Reasoning, "none"), (Depth::Thinking, ""), (Depth::Enable, ""), (Depth::Reasoning, "low")],
         Format::Chat => vec![(Depth::Effort, "none"), (Depth::Thinking, ""), (Depth::Enable, ""), (Depth::Reasoning, "none"), (Depth::Effort, "low")],
+        Format::GenerateContent => vec![(Depth::Effort, "none"), (Depth::Effort, "low")],
     };
     let (address, model) = (address.to_lowercase(), model.to_lowercase());
     let likely = match () {
@@ -367,21 +393,29 @@ struct Service<'a> {
     /// The smaller and the larger one.
     pictures: [String; 2],
     asked: AtomicU32,
+    options: wire::Options,
 }
 
 /// How to work with the service at this address. `on` is told what is being done.
+#[cfg(test)]
 pub async fn probe(http: &reqwest::Client, written: &str, model: &str, auth: Option<&Auth>, on: impl Fn(Stage)) -> Result<Found, Refusal> {
-    let addresses = wire::addresses(written).map_err(Refusal::Address)?;
+    probe_with(http, written, model, auth, &wire::Options::default(), on).await
+}
+
+/// Explicitly requested capability checks retain the same diagnostics and cache shape while honoring transport overrides.
+pub async fn probe_with(http: &reqwest::Client, written: &str, model: &str, auth: Option<&Auth>, options: &wire::Options, on: impl Fn(Stage)) -> Result<Found, Refusal> {
+    options.validate().map_err(Refusal::Other)?;
+    let addresses = wire::addresses_for(written, model, options.format).map_err(Refusal::Address)?;
     let picture = |size| picture(size).map_err(|e| Refusal::Other(format!("{e:#}")));
-    let s = Service { http, auth, model: model.trim(), pictures: [picture(SIZE)?, picture(TRIED)?], asked: AtomicU32::new(0) };
+    let s = Service { http, auth, model: model.trim(), pictures: [picture(SIZE)?, picture(TRIED)?], asked: AtomicU32::new(0), options: options.clone() };
     on(Stage::Reaching);
     let mut worst = Refusal::NotAnApi;
     for (format, address) in addresses {
         let r = match s.settle(format, &address, &on).await {
             Ok(mut f) => {
-                if f.manner.format == Format::Responses {
+                if f.manner.format == Format::Responses && options.key_header.is_none() {
                     on(Stage::Line);
-                    f.line = s.line(&f).await;
+                    f.line = s.line(&f).await?;
                 }
                 return Ok(f);
             }
@@ -419,7 +453,7 @@ pub fn meaning(status: u16, text: &str) -> Option<Refusal> {
         400 | 403 | 404 | 422 | 500 | 503 if no_model => Refusal::NoModel(vec![]),
         401 | 403 => Refusal::Key,
         404 | 405 | 410 | 501 => Refusal::NotAnApi,
-        429 => Refusal::Busy,
+        429 | 503 => Refusal::Busy,
         300..400 => Refusal::NotAnApi,
         _ => return None,
     })
@@ -465,13 +499,14 @@ impl Service<'_> {
             if !status.is_success() {
                 return Err(Fail::Status(status.as_u16(), self.redact(&r.text().await.unwrap_or_default())));
             }
+            if r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value|value.to_str().ok()).is_some_and(|value|value.to_ascii_lowercase().contains("text/html")) {
+                return Err(Fail::Strange);
+            }
             let (mut answer, mut thought) = (Answering::new(r, m.format), None);
             loop {
                 let e = match answer.next().await {
                     Ok(Some(e)) => e,
-                    Ok(None) => return Err(Fail::Strange),
-                    // something came, but nothing of ours
-                    Err(e) if e.downcast_ref::<reqwest::Error>().is_none() => return Err(Fail::Strange),
+                    Ok(None) => return Err(Fail::Broken(t("回答提前结束", "The response ended early").into())),
                     Err(e) => return Err(Fail::Broken(self.redact(&format!("{e:#}")))),
                 };
                 match e["type"].as_str().unwrap_or("") {
@@ -512,30 +547,19 @@ impl Service<'_> {
 
     /// Ask until it is known how. `body`: as the Responses API has it; what was said before is in `said`, in the words of the service.
     async fn insist(&self, address: &str, m: &mut Manner, with: With) -> Result<Seen, Refusal> {
-        let (body, mut again) = (self.body(with), true);
+        let body = self.body(with);
         let mut calmer = ways(m.format, address, self.model).into_iter();
         loop {
             let (status, text) = match self.ask(address, m, &m.whole(&body)).await {
                 Ok(s) => return Ok(s),
-                Err(Fail::Away) => return Err(Refusal::Unreachable),
-                Err(Fail::Strange) => return Err(Refusal::NotAnApi),
-                Err(Fail::TooOften) => return Err(too_often()),
-                // once can be chance
-                Err(Fail::Broken(_)) if std::mem::take(&mut again) => continue,
-                Err(Fail::Broken(e)) => return Err(meaning(200, &e).unwrap_or(Refusal::Other(e))),
                 Err(Fail::Status(s, text)) => (s, text),
+                Err(error) => return Err(error.refusal()),
             };
             let low = text.to_lowercase();
             match meaning(status, &text) {
-                Some(Refusal::Key) if m.format == Format::Messages && m.without.insert(Extra::OwnHeader) => {}
-                Some(Refusal::Busy) if std::mem::take(&mut again) => tokio::time::sleep(Duration::from_secs(3)).await,
+                Some(Refusal::Key) if self.options.key_header.is_none() && m.format == Format::Messages && m.without.insert(Extra::OwnHeader) => {}
                 Some(r) => return Err(r),
-                None if status >= 500 => {
-                    if !std::mem::take(&mut again) {
-                        return Err(Refusal::Other(text));
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                None if !matches!(status,400|422) => return Err(Fail::Status(status,text).refusal()),
                 // whoever thinks cannot be made to call a function: then rather no thinking
                 None if low.contains("thinking") && low.contains("tool_choice") && let Some((depth, least)) = calmer.next() => (m.depth, m.least) = (depth, least.into()),
                 // or it does think as long as nobody says that it is not to
@@ -552,8 +576,10 @@ impl Service<'_> {
     /// It turns the question down in every form. What is it that it does not take?
     async fn diagnosed(&self, address: &str, m: &Manner, text: String) -> Refusal {
         for (with, what) in [(With::NoPicture, Refusal::Blind), (With::NoTools, Refusal::NoHands)] {
-            if self.ask(address, m, &m.whole(&self.body(with))).await.is_ok() {
-                return what;
+            match self.ask(address, m, &m.whole(&self.body(with))).await {
+                Ok(_)=>return what,
+                Err(Fail::Status(400|422,_))=>{},
+                Err(error)=>return error.refusal(),
             }
         }
         Refusal::Other(text)
@@ -561,7 +587,7 @@ impl Service<'_> {
 
     /// How it is asked in this language.
     async fn settle(&self, format: Format, address: &str, on: &impl Fn(Stage)) -> Result<Found, Refusal> {
-        let mut m = Manner::new(format);
+        let mut m = self.options.apply(Manner::new(format));
         let mut seen = self.insist(address, &mut m, With::All).await?;
         on(Stage::Trying);
         if !seen.good() {
@@ -575,9 +601,9 @@ impl Service<'_> {
         }
         if seen.thought.is_some() {
             on(Stage::Calming);
-            (m, seen) = self.calmed(address, m, seen).await;
+            (m, seen) = self.calmed(address, m, seen).await?;
         } else if m.depth == Depth::Silent {
-            (m, seen) = self.hushed(address, m, seen).await;
+            (m, seen) = self.hushed(address, m, seen).await?;
         }
         on(Stage::GoingOn);
         let next = self.go_on(address, &mut m, &seen).await?;
@@ -586,24 +612,25 @@ impl Service<'_> {
         let (places, aims) = aims.unwrap_or_default();
         let large = next.size == TRIED && next.aim().is_some_and(|a| a.1);
         let thinks = next.thought.is_some();
-        Ok(Found { address: address.into(), manner: m, places, aims, large, thinks, line: false, ms: pace(&seen, &next) })
+        Ok(Found { address: address.into(), manner: m, places, aims, large, thinks, line: false, ms: pace(&seen, &next), options: self.options.clone() })
     }
 
     /// It has not thought about so easy a question. About a harder one it might, so it is told not to, if it listens to any of the words.
-    async fn hushed(&self, address: &str, m: Manner, seen: Seen) -> (Manner, Seen) {
+    async fn hushed(&self, address: &str, m: Manner, seen: Seen) -> Result<(Manner, Seen),Refusal> {
         for (depth, least) in ways(m.format, address, self.model).into_iter().filter(|w| w.1 != "low") {
             let next = Manner { depth, least: least.into(), ..m.clone() };
             match self.ask(address, &next, &next.whole(&self.body(With::All))).await {
-                Ok(s) if s.good() && s.thought.is_none() => return (next, s),
+                Ok(s) if s.good() && s.thought.is_none() => return Ok((next, s)),
                 Err(Fail::Status(400 | 422, _)) => {}
-                _ => break,
+                Err(error)=>return Err(error.refusal()),
+                Ok(_)=>break,
             }
         }
-        (m, seen)
+        Ok((m, seen))
     }
 
     /// The way in which it thinks the least and still does what it is told.
-    async fn calmed(&self, address: &str, m: Manner, seen: Seen) -> (Manner, Seen) {
+    async fn calmed(&self, address: &str, m: Manner, seen: Seen) -> Result<(Manner, Seen),Refusal> {
         let (tried, mut best) = (m.depth, (m, seen));
         for (depth, least) in ways(best.0.format, address, self.model) {
             // while it thinks, some cannot be made to call a function
@@ -617,7 +644,11 @@ impl Service<'_> {
                 next.without.insert(Extra::Forced);
                 r = self.ask(address, &next, &next.whole(&self.body(With::All))).await;
             }
-            let Ok(s) = r else { continue };
+            let s=match r {
+                Ok(seen)=>seen,
+                Err(Fail::Status(400|422,_))=>continue,
+                Err(error)=>return Err(error.refusal()),
+            };
             let less = |a: &Seen, b: &Seen| match (a.thought, b.thought) {
                 (None, _) => true,
                 (Some(_), None) => false,
@@ -633,7 +664,7 @@ impl Service<'_> {
                 }
             }
         }
-        best
+        Ok(best)
     }
 
     /// The same once more, as the second question of a conversation: with its first answer, and with what became of its calls. The picture is
@@ -654,21 +685,16 @@ impl Service<'_> {
                 Ok(_) if std::mem::take(&mut again) => {}
                 // if it does not say what it minds, it may be the size
                 Err(Fail::Status(400 | 422, text)) if let Some(next) = if size == SIZE { m.yielding(&text) } else { m.minding(&text) } => *m = next,
-                Err(Fail::Status(s, _)) if (s >= 500 || s == 429) && std::mem::take(&mut again) => tokio::time::sleep(Duration::from_secs(1)).await,
-                Err(Fail::Broken(_)) if std::mem::take(&mut again) => tokio::time::sleep(Duration::from_secs(1)).await,
-                Ok(_) | Err(Fail::Status(..) | Fail::Broken(_)) if size != SIZE => size = SIZE,
+                Ok(_) | Err(Fail::Status(400|422,_)) if size != SIZE => size = SIZE,
                 Ok(_) => return Err(Refusal::NoHands),
-                Err(Fail::Status(s, text)) => return Err(meaning(s, &text).unwrap_or(Refusal::Other(text))),
-                Err(Fail::Broken(e)) => return Err(Refusal::Other(e)),
-                Err(Fail::Away) => return Err(Refusal::Unreachable),
-                Err(Fail::Strange) => return Err(Refusal::NotAnApi),
-                Err(Fail::TooOften) => return Err(too_often()),
+                Err(error) => return Err(error.refusal()),
             }
         }
     }
 
-    /// Two short questions over a line that stays open; the second one goes on from the first. Whatever goes wrong: then there is none.
-    async fn line(&self, f: &Found) -> bool {
+    /// Two short questions over a line that stays open. A failed handshake is harmless; losing a submitted question stops the check.
+    async fn line(&self, f: &Found) -> Result<bool,Refusal> {
+        let mut submitted=false;
         let went = async {
             let mut req = f.address.replacen("http", "ws", 1).into_client_request().ok()?;
             if let Some(h) = header(self.auth).await {
@@ -684,22 +710,27 @@ impl Service<'_> {
                 if !from.is_null() {
                     b["previous_response_id"] = from.clone();
                 }
+                submitted=true;
                 ws.send(Message::text(b.to_string())).await.ok()?;
                 from = loop {
                     let Message::Text(t) = ws.next().await?.ok()? else { continue };
                     let e: Value = serde_json::from_str(&t).ok()?;
                     match e["type"].as_str()? {
                         "response.completed" => break e["response"]["id"].clone(),
-                        "error" | "response.failed" | "response.incomplete" => return None,
+                        "error" | "response.failed" | "response.incomplete" => return Some(false),
                         _ => {}
                     }
                 };
                 from.as_str()?;
             }
             let _ = ws.close(None).await;
-            Some(())
+            Some(true)
         };
-        tokio::time::timeout(LINE, went).await.is_ok_and(|r| r.is_some())
+        match tokio::time::timeout(LINE,went).await {
+            Ok(Some(usable))=>Ok(usable),
+            _ if submitted=>Err(Refusal::Uncertain(t("长连接在请求后中断或超时", "The connection ended or timed out after submission").into())),
+            _=>Ok(false),
+        }
     }
 }
 

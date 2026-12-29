@@ -159,6 +159,8 @@ fn usage(u: &Map<String, Value>) -> Value {
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (read, written) = (n("cache_read_input_tokens"), n("cache_creation_input_tokens"));
     let thought = u.get("output_tokens_details").and_then(|d| d["thinking_tokens"].as_u64()).unwrap_or(0);
-    json!({"input_tokens": n("input_tokens") + read + written, "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-        "output_tokens": n("output_tokens"), "output_tokens_details": {"reasoning_tokens": thought}})
+    let mut out=json!({"input_tokens":u.get("input_tokens").and_then(Value::as_u64).map(|input|input + read + written), "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+        "output_tokens":u.get("output_tokens").and_then(Value::as_u64), "output_tokens_details": {"reasoning_tokens": thought}});
+    if let Some(cost)=u.get("cost").filter(|cost|cost.is_number()) { out["cost"]=cost.clone(); }
+    out
 }

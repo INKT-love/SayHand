@@ -1,6 +1,5 @@
 //! The latest picture of the screen, plus "did it change / has it settled" tests. Nothing here leaves the machine.
 use crate::replay::{Look, Replay};
-use crate::wire::GRID;
 use anyhow::Result;
 use fast_image_resize::{PixelType, ResizeOptions, Resizer, images::Image, images::ImageRef};
 use std::collections::VecDeque;
@@ -237,10 +236,10 @@ impl Frame {
 
     /// The point on the picture of this frame that is uploaded in size `sent`, for a point on the virtual desktop; it may lie outside.
     pub fn from_desktop(&self, x: f32, y: f32, sent: (u32, u32)) -> (i32, i32) {
-        let k = sent.0 as f32 / self.w as f32;
-        // only there it is not the shape of the picture
-        let down = if sent == GRID { sent.1 as f32 / self.h as f32 } else { k };
-        (((x - self.x as f32) * k).round() as i32, ((y - self.y as f32) * down).round() as i32)
+        // Each uploaded side is rounded independently, including the 14-pixel image grid.
+        // Reusing the width ratio for y slowly moves annotations away from tiny targets.
+        let on = |v: f32, origin: i32, native: u32, uploaded: u32| ((v as f64 - origin as f64) * uploaded as f64 / native as f64).round() as i32;
+        (on(x, self.x, self.w, sent.0), on(y, self.y, self.h, sent.1))
     }
 
     /// The point on the virtual desktop for a point on the uploaded picture of this frame.
@@ -587,6 +586,28 @@ impl FrameStore {
             mask.hide_tile(k % tw, k / tw);
         }
         if after.diff(before, r, Some(&mask)) > REGION_CHANGED { Drift::Changed } else { Drift::Always }
+    }
+
+    /// The broad guard alone can miss a checkbox or close icon disappearing in an otherwise unchanged window.
+    /// Check its center at two native-pixel scales, without changing screen-wide motion thresholds.
+    pub fn target_drift(&self, before: &Frame, after: &Frame, at: (i32, i32), area: Rect) -> Drift {
+        let broad = self.drift(before, after, area);
+        if !before.same_place(after) || broad == Drift::Always { return broad; }
+        let mask = self.ours.lock().unwrap().mask(before, after);
+        let center = |half| after.recolored(before, Rect::around(at.0, at.1, half, half), mask.as_ref());
+        let centers = [center(12), center(24)];
+        if broad == Drift::Changed {
+            // A hover/selection tint with the same light/dark structure is not a moved target.
+            let tint = after.recolored(before, area, mask.as_ref()).is_some_and(|r| r.only_color());
+            let center_kept = centers.iter().flatten().all(|r| r.only_color() || r.contrast.0 < 4.0 && r.contrast.1 < 4.0);
+            return if tint && center_kept { Drift::Same } else { Drift::Changed };
+        }
+        let changed = centers.iter().flatten().any(|r| {
+            // Differences below 25/channel were already excluded by `differs`; sparse noise and
+            // flat shading have neither enough changed pixels nor a recognizable local structure.
+            r.changed >= 0.02 && r.contrast.0.max(r.contrast.1) >= 8.0 && !r.only_color()
+        });
+        if changed { Drift::Changed } else { Drift::Same }
     }
 
     /// How a place has changed since `before`, apart from our own marks.
@@ -1007,6 +1028,82 @@ pub mod tests {
     }
 
     #[test]
+    fn tiny_target_details_are_not_diluted_by_the_broad_guard() {
+        let st = FrameStore::default();
+        let at = (160, 120);
+        let area = Rect::around(at.0, at.1, 60, 40);
+        let mut before = flat(320, 240, 200);
+        paint(&mut before, Rect::around(at.0, at.1, 4, 4), 0);
+        let gone = flat(320, 240, 200);
+        assert_eq!(st.drift(&before, &gone, area), Drift::Same, "the 8x8 icon is below 15% of 120x80");
+        assert_eq!(st.target_drift(&before, &gone, at, area), Drift::Changed);
+        let mut moved = flat(320, 240, 200);
+        paint(&mut moved, Rect::around(at.0 + 18, at.1, 4, 4), 0);
+        assert_eq!(st.target_drift(&before, &moved, at, area), Drift::Changed);
+    }
+
+    #[test]
+    fn local_freshness_ignores_hover_tints_small_noise_and_changes_beside_the_target() {
+        let st = FrameStore::default();
+        let at = (160, 120);
+        let area = Rect::around(at.0, at.1, 60, 40);
+        let mut before = flat(320, 240, 200);
+        paint(&mut before, Rect::around(at.0, at.1, 4, 4), 20);
+        let mut hover = flat(320, 240, 150);
+        paint(&mut hover, Rect::around(at.0, at.1, 4, 4), 0);
+        assert_eq!(st.target_drift(&before, &hover, at, area), Drift::Same, "the glyph and its position are unchanged");
+        let mut noise = flat(320, 240, 220);
+        paint(&mut noise, Rect::around(at.0, at.1, 4, 4), 40);
+        assert_eq!(st.target_drift(&before, &noise, at, area), Drift::Same, "20 levels per channel are below the noise threshold");
+        let mut beside = flat(320, 240, 200);
+        paint(&mut beside, Rect::around(at.0, at.1, 4, 4), 20);
+        paint(&mut beside, Rect::around(at.0 + 40, at.1, 4, 4), 0);
+        assert_eq!(st.target_drift(&before, &beside, at, area), Drift::Same, "a small adjacent badge is outside both center patches");
+    }
+
+    #[test]
+    fn local_freshness_still_honors_own_marks_and_continuous_animation() {
+        let st = FrameStore::default();
+        let at = (160, 120);
+        let area = Rect::around(at.0, at.1, 60, 40);
+        st.push(flat(320, 240, 200));
+        let before = st.latest().unwrap();
+        st.set_ours(&[Rect::around(at.0, at.1, 8, 8)]);
+        let mut marked = flat(320, 240, 200);
+        paint(&mut marked, Rect::around(at.0, at.1, 4, 4), 0);
+        st.push(marked);
+        assert_eq!(st.target_drift(&before, &st.latest().unwrap(), at, area), Drift::Same);
+
+        let animated = FrameStore::default();
+        let start = Instant::now() - Duration::from_millis(1500);
+        let mut before = None;
+        for n in 0..=30 {
+            let when = start + Duration::from_millis(n * 50);
+            let frame = Frame { at: when, ..flat(320, 240, if n % 2 == 0 { 20 } else { 200 }) };
+            push_at(&animated, frame, when);
+            if n == 15 { before = animated.latest(); }
+        }
+        let (before, after) = (before.unwrap(), animated.latest().unwrap());
+        assert_eq!(animated.target_drift(&before, &after, at, area), Drift::Always, "persistent animation keeps the existing escape route");
+    }
+
+    #[test]
+    fn independently_rounded_axes_and_negative_desktop_origins_map_back() {
+        let frame = Frame { x: -3840, y: -200, ..Frame::new(3840, 2160, vec![]) };
+        assert_eq!(frame.from_desktop(-1920.0, 880.0, (1722, 966)), (861, 483));
+        for (native, sent) in [((3840, 2160), (1722, 966)), ((2160, 3840), (966, 1722)), ((3840, 2160), crate::wire::GRID), ((2560, 1440), (1067, 600))] {
+            let f = Frame { x: -(native.0 as i32), y: -300, ..Frame::new(native.0, native.1, vec![]) };
+            for (a, b) in [(0.2, 0.1), (0.5, 0.5), (0.8, 0.9)] {
+                let (x, y) = (f.x + (native.0 as f64 * a) as i32, f.y + (native.1 as f64 * b) as i32);
+                let on = f.from_desktop(x as f32, y as f32, sent);
+                let back = f.to_desktop(on.0, on.1, sent);
+                assert!((back.0 - x).abs() <= (native.0 as f64 / sent.0 as f64).ceil() as i32);
+                assert!((back.1 - y).abs() <= (native.1 as f64 / sent.1 as f64).ceil() as i32);
+            }
+        }
+    }
+
+    #[test]
     fn points_on_the_picture_land_on_the_right_display() {
         // a 4K display at 150 % to the left of the primary one, sent as 1920x1080
         let f = Frame { x: -3840, y: -200, display: 1, ..flat(3840, 2160, 0) };
@@ -1119,14 +1216,23 @@ pub mod tests {
         };
         for i in 0..20 {
             st.push(snow(i, false));
-            std::thread::sleep(ms(40));
         }
-        let (t, s) = (Instant::now(), Settle { first: ms(150), quiet: ms(80), max: ms(1000) });
+        let s = Settle { first: ms(150), quiet: ms(80), max: ms(1000) };
         let before = st.latest().unwrap();
         for i in 20..24 {
             st.push(snow(i, false));
-            std::thread::sleep(ms(40));
         }
+        // The behavior depends on 40 ms between captures, not on debug pixel processing or
+        // the Windows scheduler. Replay those same event times after generating the images.
+        let end = Instant::now();
+        {
+            let mut inner = st.inner.lock().unwrap();
+            let samples = inner.history.len();
+            for (index, (at, _)) in inner.history.iter_mut().enumerate() {
+                *at = end - ms((samples - index) as u64 * 40);
+            }
+        }
+        let t = end - ms(160);
         assert!(!st.differs(&before, &st.latest().unwrap(), t), "only snow");
         assert!(!st.settle(t, s, || false));
         let t = Instant::now();

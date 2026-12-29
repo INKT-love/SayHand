@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Half size of the area around a click target that must still look like the picture the model saw.
 const REGION: (i32, i32) = (60, 40);
+/// The vision worker normally stops earlier; also bound a missing or disconnected worker here.
+const CONFIRM_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 
 /// How long a button stays down, and how long the pointer stays afterwards: some programs ask where the pointer is
 /// only when they handle the click, context menus above all.
@@ -70,10 +72,15 @@ const OTHER_WINDOW: Why = ("another window came to the front after your screensh
 const OTHER_DISPLAY: Why = ("the view moved to another screen after your screenshot", "画面已切换到另一块屏幕");
 pub const TARGET_CHANGED: Why = ("the target area changed after your screenshot", "目标区域已变化");
 pub const NOT_SEEN: Why = (
-    "enlarged just before, that place does not show what you named in \"target\". Find it on the new screenshot and press it where it is; \
-if you are certain that it is this place, press it again",
+    "enlarged just before, that place does not show what you named in \"target\". Find a verifiable target on a fresh screenshot or use another method; do not repeat a blind press",
     "放大后没找到要点的目标",
 );
+pub const NOT_CLEAR: Why = (
+    "the enlarged target could not be verified; nothing was pressed. Look at a fresh screenshot before retrying",
+    "放大后无法确认目标，未点击，请重新查看",
+);
+const EARLIER_FRAME: Why = ("capture returned a frame older than the one you chose the action on; needs a fresh look", "收到过期截图，需要重新查看");
+const DEPENDENCY_SKIPPED: Why = ("an earlier step of this answer was not carried out, so its dependent steps were skipped", "前一步未执行，已跳过后续依赖步骤");
 const MARKS_CHANGED: Why = ("your marks on the screen changed after your screenshot; look at a fresh one before clicking", "标注已变化，需要新截图");
 const KEY_HELD: Why = ("the user is holding a modifier key", "用户按住了修饰键");
 const MOUSE_BUSY: Why = ("the user kept using the mouse", "用户正在使用鼠标");
@@ -368,6 +375,7 @@ fn nap(ms: u64) {
 
 impl Executor {
     pub fn run(mut self, rx: Receiver<Job>, on: impl Fn(Outcome)) {
+        let mut rejected = None;
         loop {
             let job = if self.grip.holds() {
                 match rx.recv_timeout(BEAT) {
@@ -397,6 +405,8 @@ impl Executor {
                     self.aimed = Some((gen_, x, y, r, t));
                 }
                 Job::Do { gen_, step, action, basis, follows, look } => {
+                    let dependency_failed = follows && rejected == Some(gen_);
+                    if !follows { rejected = None; }
                     let mut started = None;
                     self.look = look;
                     (self.hurried, self.rested, self.drifted, self.follows) = (false, false, false, follows);
@@ -406,10 +416,11 @@ impl Executor {
                     }
                     self.grip.gen_ = gen_;
                     self.grip.drew &= follows && matches!(action, Action::Move { .. });
-                    let kind = match self.act(gen_, &action, &basis, &mut started) {
+                    let kind = match if dependency_failed { Err(Kind::Stale(DEPENDENCY_SKIPPED)) } else { self.act(gen_, &action, &basis, &mut started) } {
                         Ok(changed) => Kind::Done { changed },
                         Err(k) => k,
                     };
+                    if !matches!(kind, Kind::Done { .. }) { rejected = Some(gen_); }
                     self.free();
                     self.grip.used = Some(Instant::now());
                     let acted = self.last_press;
@@ -671,11 +682,13 @@ impl Executor {
         if b.foreground != ANY_WINDOW && self.body.foreground() != b.foreground {
             return Err(Kind::Stale(OTHER_WINDOW));
         }
-        if self.store.latest().is_some_and(|now| !now.same_place(&b.frame)) {
-            return Err(Kind::Stale(OTHER_DISPLAY));
+        let now = self.store.latest();
+        if let Some(now) = &now {
+            if !now.same_place(&b.frame) { return Err(Kind::Stale(OTHER_DISPLAY)); }
+            if now.at < b.frame.at { return Err(Kind::Stale(EARLIER_FRAME)); }
         }
-        if let (Some((x, y)), Some(now)) = (region, self.store.latest()) {
-            match self.store.drift(&b.frame, &now, Rect::around(x, y, REGION.0, REGION.1)) {
+        if let (Some((x, y)), Some(now)) = (region, now) {
+            match self.store.target_drift(&b.frame, &now, (x, y), Rect::around(x, y, REGION.0, REGION.1)) {
                 Drift::Same => {}
                 Drift::Changed if !b.insist => {
                     let near = |part: i32| self.store.recolored(&b.frame, &now, Rect::around(x, y, REGION.0 / part, REGION.1 / part));
@@ -753,9 +766,10 @@ impl Executor {
     }
 
     /// Our pointer is at the place that is to be pressed next. Look at it once more, enlarged, as it is at this moment. Returns where to press
-    /// and the picture that is known from; None: where it was going to, by what was known before.
+    /// and the picture that is known from; None: no precise look was requested (or this is a practice run).
     fn confirm(&mut self, gen_: u64, at: Point, basis: &Basis, before: Instant) -> Result<Option<(Point, Basis)>, Kind> {
-        let Some(what) = self.look.take().filter(|_| self.closer.is_some() && !self.practice) else { return Ok(None) };
+        let Some(what) = self.look.take().filter(|_| !self.practice) else { return Ok(None) };
+        if self.closer.is_none() { return Err(Kind::Stale(NOT_CLEAR)); }
         if self.follows {
             // what the step before does to the screen may only be beginning
             let ms = Duration::from_millis;
@@ -765,9 +779,10 @@ impl Executor {
         for _ in 0..2 {
             self.wait_for_mouse(gen_)?;
             self.check(basis, None)?;
-            let (Some(frame), Some(closer), t0) = (self.store.latest(), &self.closer, Instant::now()) else { return Ok(None) };
+            let (Some(frame), Some(closer), t0) = (self.store.latest(), &self.closer, Instant::now()) else { return Err(Kind::Stale(NOT_CLEAR)) };
             let answer = closer(frame.clone(), at, what.clone());
             let seen = loop {
+                if t0.elapsed() >= CONFIRM_WAIT { break Some(Seen::Unclear); }
                 // what the user's own hand does meanwhile may change the place, so this answer does not count
                 if self.lease.in_use(t0.elapsed()) {
                     break None;
@@ -780,7 +795,7 @@ impl Executor {
             };
             let to = match seen {
                 None => continue,
-                Some(Seen::Unclear) => return Ok(None),
+                Some(Seen::Unclear) => return Err(Kind::Stale(NOT_CLEAR)),
                 Some(Seen::NotThere) => return Err(Kind::Stale(NOT_SEEN)),
                 Some(Seen::At(to)) => to,
             };
@@ -795,8 +810,12 @@ impl Executor {
             } else {
                 self.tip.at(to.0, to.1);
             }
+            let verified = Basis { frame, ..basis.clone() };
+            // The verifier may have taken seconds, and travelling to its corrected point also takes time.
+            // Holds do not go through borrow(), so protect them here as well as ordinary clicks.
+            self.check(&verified, Some(to))?;
             self.notes.pressed = Some(to);
-            return Ok(Some((to, Basis { frame, ..basis.clone() })));
+            return Ok(Some((to, verified)));
         }
         Err(Kind::Stale(MOUSE_BUSY))
     }
@@ -1011,8 +1030,19 @@ impl Executor {
                 }
             }
             let looked = if a.presses() { self.confirm(gen_, (x, y), basis, before)? } else { None };
-            let (to, basis) = looked.as_ref().map_or(((x, y), basis), |(to, b)| (*to, b));
-            return self.borrow(gen_, to, basis, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
+            let (to, verified) = looked.as_ref().map_or(((x, y), basis), |(to, b)| (*to, b));
+            if let Action::Drag { to: drop, .. } = a {
+                // Only the source was enlarged. A rearranged destination cannot
+                // be authorised by the new picture of the grab handle.
+                let original = Basis { insist: false, ..basis.clone() };
+                if let Err(reason) = self.check(&original, Some(*drop)) {
+                    self.notes.pressed = None;
+                    return Err(reason);
+                }
+                if self.body.out_of_reach_at(drop.0, drop.1) { return Err(Kind::Failed(OUT_OF_REACH)); }
+                if let Some(id) = self.marks.cover_at(drop.0, drop.1) { return Err(Kind::Covered(id)); }
+            }
+            return self.borrow(gen_, to, verified, matches!(a, Action::Move { .. }), |me| me.pointer_step(gen_, a));
         }
         self.give_back();
         if let Some(b) = basis {
@@ -1365,10 +1395,10 @@ mod tests {
         let o = r.looks_for("确定", click(420, 300), true);
         assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (FINE, Some((431, 302)), vec!["to 431,302".to_string()]));
         assert_eq!(looks.lock().unwrap().0.iter().map(|l| (l.0, l.1.as_str())).collect::<Vec<_>>(), [((400, 300), "保存"), ((420, 300), "确定")]);
-        // no answer that could be used: the place stays
+        // An inconclusive or disconnected verifier does not authorize the original coordinate.
         for x in [500, 520] {
             let o = r.looks_for("确定", click(x, 300), false);
-            assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (FINE, None, vec![format!("to {x},300")]));
+            assert_eq!((o.kind, o.notes.pressed, pressed(&r)), (Kind::Stale(NOT_CLEAR), None, vec![]));
         }
         // what is dragged is taken where it is, and dropped where it was to go
         let o = r.looks_for("标题栏", Action::Drag { x: 100, y: 90, to: (300, 200) }, false);
@@ -1393,6 +1423,85 @@ mod tests {
         let (r, _) = precise(vec![Reply::Is(Seen::NotThere)]);
         let o = r.looks_for("保存", Action::Click { x: 400, y: 300 }, false);
         assert_eq!((o.kind, o.notes.pressed, r.events()), (Kind::Stale(NOT_SEEN), None, vec![]));
+    }
+
+    #[test]
+    fn an_explicit_precise_request_needs_a_verification_worker() {
+        let r = rig(Speed::Fast);
+        assert_eq!(r.looks_for("小关闭按钮", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(NOT_CLEAR));
+        assert!(r.events().is_empty());
+    }
+
+    #[test]
+    fn an_unclear_precise_target_blocks_already_queued_dependencies() {
+        let (r, _) = precise(vec![Reply::Is(Seen::Unclear)]);
+        for (step, action, follows, look) in [
+            (10, Action::Click { x: 400, y: 300 }, false, Some("发送按钮".into())),
+            (11, Action::Type { text: "must not be typed".into() }, true, None),
+            (12, Action::Hotkey { keys: "enter".into() }, true, None),
+        ] {
+            r.tx.send(Job::Do { gen_: 1, step, action, basis: r.basis.clone(), follows, look }).unwrap();
+        }
+        for (step, why) in [(10, NOT_CLEAR), (11, DEPENDENCY_SKIPPED), (12, DEPENDENCY_SKIPPED)] {
+            let outcome = r.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!((outcome.step, outcome.kind), (step, Kind::Stale(why)));
+        }
+        assert!(r.events().is_empty(), "neither the click nor the text/Enter reached the body");
+        assert_eq!(r.go(Action::Click { x: 300, y: 200 }), FINE, "a new independent plan is not permanently blocked");
+    }
+
+    #[test]
+    fn a_timed_out_precise_answer_cannot_press_later() {
+        let (r, _) = precise(vec![Reply::Late(CONFIRM_WAIT.as_millis() as u64 + 100, Seen::At((400, 300)))]);
+        assert_eq!(r.looks_for("保存", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(NOT_CLEAR));
+        nap(150);
+        assert!(r.events().is_empty(), "a late verification cannot bring a skipped step back");
+    }
+
+    #[test]
+    fn a_precise_answer_does_not_override_focus_or_target_changes() {
+        let (r, looks) = precise(vec![Reply::Late(120, Seen::At((400, 300)))]);
+        let (shared, seen) = (r.s.clone(), looks.clone());
+        std::thread::spawn(move || {
+            while seen.lock().unwrap().0.is_empty() { nap(1); }
+            shared.fg.store(7, Ordering::Relaxed);
+        });
+        assert_eq!(r.looks_for("保存", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(OTHER_WINDOW));
+        assert!(r.events().is_empty());
+
+        let (r, looks) = precise(vec![Reply::Late(120, Seen::At((400, 300)))]);
+        let mut icon = flat(800, 600, 200);
+        crate::frame::tests::paint(&mut icon, Rect::around(400, 300, 4, 4), 0);
+        r.store.push(icon);
+        let (store, seen) = (r.store.clone(), looks.clone());
+        std::thread::spawn(move || {
+            while seen.lock().unwrap().0.is_empty() { nap(1); }
+            store.push(flat(800, 600, 200));
+        });
+        assert_eq!(r.looks_for("小关闭按钮", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(TARGET_CHANGED));
+        assert!(r.events().is_empty(), "the verified image was already superseded before the button went down");
+    }
+
+    #[test]
+    fn a_verified_grab_does_not_authorize_a_changed_drop_location() {
+        let (r, _) = precise(vec![Reply::Is(Seen::At((120, 90)))]);
+        let mut screen = flat(800, 600, 200);
+        crate::frame::tests::paint(&mut screen, Rect::around(650, 500, 16, 16), 0);
+        r.store.push(screen);
+        let o = r.looks_for("拖动手柄", Action::Drag { x: 100, y: 90, to: (650, 500) }, false);
+        assert_eq!((o.kind, o.notes.pressed), (Kind::Stale(TARGET_CHANGED), None));
+        assert!(r.events().is_empty(), "a stale destination must stop before button down");
+    }
+
+    #[test]
+    fn an_older_capture_never_authorizes_a_press_or_focus_sensitive_input() {
+        let r = rig(Speed::Fast);
+        let mut old = flat(800, 600, 200);
+        old.at = r.basis.frame.at - Duration::from_secs(1);
+        r.store.push(old);
+        assert_eq!(r.go(Action::Click { x: 400, y: 300 }), Kind::Stale(EARLIER_FRAME));
+        assert_eq!(r.go(Action::Type { text: "must not be typed".into() }), Kind::Stale(EARLIER_FRAME));
+        assert!(r.events().is_empty());
     }
 
     /// The look goes by the screen as it is then, and so does what counts as a change afterwards.
@@ -1585,14 +1694,16 @@ mod tests {
 
     #[test]
     fn waiting_for_the_next_picture_is_patient_and_can_be_cut_short() {
-        let r = rig(Speed::Fast);
+        let mut r = rig(Speed::Fast);
         r.next.set(Some(&Action::Wait { on: crate::action::WaitFor::Screen }), false);
         let wait = || Action::Wait { on: crate::action::WaitFor::Screen };
-        r.go(Action::Click { x: 400, y: 300 });
+        assert_eq!(r.go(Action::Click { x: 400, y: 300 }), FINE);
         r.changes_after(700);
         let (kind, _, took) = r.then(wait());
         assert!(kind == Kind::Done { changed: true } && (650..1100).contains(&took), "a page that comes late: {took}");
-        r.go(Action::Click { x: 400, y: 300 });
+        // This is a new action chosen after seeing the changed page, not a dependency of the stale screenshot.
+        r.basis.frame = r.store.latest().unwrap();
+        assert_eq!(r.go(Action::Click { x: 400, y: 300 }), FINE);
         let (kind, _, took) = r.then(wait());
         assert!(kind == Kind::Done { changed: false } && (1300..1800).contains(&took), "nothing comes at all: {took}");
         r.tx.send(Job::Do { gen_: 1, step: 0, action: wait(), basis: r.basis.clone(), follows: true, look: None }).unwrap();
@@ -1667,11 +1778,17 @@ mod tests {
 
     #[test]
     fn a_waiting_step_shortens_the_look_at_the_screen() {
-        let r = rig(Speed::Fast);
+        // Keep a screen-wait budget after HOLD/STAY even on a coarse Windows timer, so this
+        // actually exercises cancellation by Next rather than a first-look timeout already over.
+        let r = rig_that_waits(Speed::Fast, false, Settle {
+            first: Duration::from_millis(200), quiet: Duration::from_millis(20), max: Duration::from_millis(1000),
+        });
         let key = |k: &str| Action::Hotkey { keys: k.into() };
         r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
         let o = r.outcome(Action::Click { x: 400, y: 300 });
-        assert!(o.hurried && o.acted.elapsed() < Duration::from_millis(45), "{:?}", o.acted.elapsed());
+        // Measure the extra screen wait, not the mandatory HOLD/STAY mouse timings: Windows may
+        // round those sleeps up by a scheduler tick even though no screen wait was added.
+        assert!(o.hurried && o.notes.waited.is_some_and(|(time, over)| time < Duration::from_millis(45) && matches!(over, Over::Stopped(_))), "{:?}", o.notes.waited);
         r.next.set(Some(&key("enter")), false);
         let o = r.outcome(Action::Type { text: "ab".into() });
         assert!(o.hurried && o.kind == Kind::Done { changed: false }, "typing goes on even if nothing is to be seen");

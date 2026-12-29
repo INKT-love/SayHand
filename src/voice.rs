@@ -116,6 +116,12 @@ impl Gate {
             self.room = match self.held {
                 true if all.len() < ROOM_KNOWN => 0.0,
                 true => all[all.len() / 10].min(all[all.len() - 1] * CLEARLY / 3.0),
+                // An utterance can start with the first audio frame. Do not learn
+                // a voiced onset as background noise before a baseline exists.
+                // A full room window can still learn a continuous machine
+                // tone. Never freeze the noise floor for an entire session.
+                false if (all.len() < ROOM && self.talk.as_ref().is_some_and(|t| t.voiced >= WORD))
+                    || (all.len() < ROOM_KNOWN && (self.talk.is_some() || is_voice(chunk))) => self.room,
                 false => all[all.len() / 10],
             };
         }
@@ -218,6 +224,16 @@ pub mod tests {
             for (is, was) in long.iter().zip([1.0, 2.24, 0.4]) {
                 assert!((is - was - 0.36).abs() < 0.13, "room {room}: {long:?}");
             }
+        }
+    }
+
+    #[test]
+    fn speech_right_at_startup_is_not_learnt_as_room_noise() {
+        for seconds in [0.6, 1.8, 3.0] {
+            let immediate = [speech(seconds), vec![0; RATE as usize]].concat();
+            let result = cuts(&mut Gate::default(), &immediate);
+            assert_eq!(names(&result), "bts");
+            assert!(told(&result) >= seconds, "speech was cut before the first real pause");
         }
     }
 

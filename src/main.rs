@@ -236,51 +236,28 @@ async fn authorize(cfg: &config::Config) -> Result<Auth> {
     Ok(Auth::Plan(p))
 }
 
-/// Why the user's own service cannot be used, in a way that `trouble` understands. `what`: which of the two it is.
-fn refused(what: &str, r: probe::Refusal) -> anyhow::Error {
-    let code = match r {
-        probe::Refusal::Key => "HTTP 401 ",
-        probe::Refusal::Money => "HTTP 402 ",
-        probe::Refusal::Busy => "HTTP 503 ",
-        _ => "",
-    };
-    anyhow::anyhow!("{}{what}{code}{}", trouble::OWN, r.text())
-}
-
-/// How to talk to the service that the user has brought along; None: it is one of those the program knows. That was found out when it was
-/// entered. Whoever has written it into the settings by hand waits for it now.
-async fn own_service(cfg: &config::Config, auth: &Auth, http: &reqwest::Client) -> Result<Option<Arc<wire::Service>>> {
+/// Use the matching cached capabilities or the explicit protocol; never bill a probe at startup.
+fn own_service(cfg: &config::Config) -> Result<Option<Arc<wire::Service>>> {
     let b = &cfg.provider;
     if b.api != config::Api::Custom {
         return Ok(None);
     }
-    let found = match probe::kept(&b.url, &b.model) {
-        Some(f) => f,
-        None => {
-            println!("第一次使用 {}，先试一下它的接口", b.model);
-            let f = probe::probe(http, &b.url, &b.model, Some(auth), |_| ()).await.map_err(|r| refused("", r))?;
-            if let Err(e) = probe::keep(&f, &b.url, &b.model) {
-                println!("试出来的结果没有存下来，下次启动会再试：{e:#}");
-            }
-            f
-        }
+    let options = wire::Options { format: b.format, max_output_tokens: b.max_output_tokens, key_header: b.key_header.clone() };
+    let service = if let Some(found) = probe::kept(&b.url, &b.model).filter(|f| f.matches(&options)) {
+        found.service_with(&options)
+    } else if options.format.is_some() {
+        wire::Service::manual(&b.url, &b.model, &options).map_err(anyhow::Error::msg)?
+    } else {
+        bail!("{}{}", trouble::OWN, ui::t("请在设置中选择接口格式，或手动检测此服务。", "Select an API format or run a capability check in Settings."));
     };
-    println!("{}：{}", b.model, found.text());
-    Ok(Some(Arc::new(found.service())))
+    Ok(Some(Arc::new(service)))
 }
 
-/// The same for a service that writes down what is said.
-async fn own_ears(to: &config::Transcribe, key: &key::Key, http: &reqwest::Client) -> Result<hearing::Heard> {
-    if let Some(h) = hearing::kept(&to.url, &to.model) {
-        return Ok(h);
-    }
-    println!("第一次使用 {}，先试一下它的接口", to.model);
-    let h = hearing::probe(http, &to.url, &to.model, Some(&Auth::Key(key.clone()))).await.map_err(|r| refused(ui::t("听写：", "Speech: "), r))?;
-    if let Err(e) = hearing::keep(&h, &to.url, &to.model) {
-        println!("试出来的结果没有存下来，下次启动会再试：{e:#}");
-    }
-    println!("{}：{}", to.model, h.text());
-    Ok(h)
+/// Loading a profile never submits a billed audio sample.
+fn own_ears(to: &config::Transcribe) -> Result<hearing::Heard> {
+    to.manual_hearing().map_err(anyhow::Error::msg)?
+        .or_else(|| hearing::kept(&to.url, &to.model))
+        .with_context(|| format!("{}{}", trouble::OWN, ui::t("请在设置中选择听写协议，或手动检测听写服务。", "Select a speech protocol or run a speech check in Settings.")))
 }
 
 async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
@@ -292,7 +269,7 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
 }
 
 /// How the user's words get to the model. Only the keys that are needed are asked for.
-async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
+fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
     if let Some(live) = cfg.duplex() {
         let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [hear] always 设为 false", live.model))?;
         return Ok(Hearing::Always { live, key, http: http.clone() });
@@ -303,7 +280,7 @@ async fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing
     };
     if to.api == config::Api::Custom {
         let key = cfg.key(&to.key_env).unwrap_or_else(|_| key::Key::none());
-        let own = own_ears(&to, &key, http).await?;
+        let own = own_ears(&to)?;
         let by = Arc::new(transcriber::Transcriber::new(to, key)?.by(Some(own)));
         return Ok(if cfg.hears_all() { Hearing::Open(by) } else { Hearing::Held(Some(by)) });
     }
@@ -447,7 +424,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let testing = wav.is_some() || sim_file.is_some();
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
-    let service = own_service(&cfg, &auth, &http).await?;
+    let service = own_service(&cfg)?;
     if let Some(s) = &service {
         // where it always thinks first, a quick question would be none
         cfg.model.quick &= !s.thinks;
@@ -456,7 +433,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             cfg.provider.small_height = 0;
         }
     }
-    let mut hearing = hearing(&cfg, &http).await?;
+    let mut hearing = hearing(&cfg, &http)?;
     if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
         let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
         match names {
@@ -611,7 +588,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         }
     }
     let shown: Vec<_> = view.displays().iter().map(|d| format!("{}x{} at {},{} {}%", d.w, d.h, d.x, d.y, d.scale)).collect();
-    log.ev("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "provider": cfg.provider.name, "model": cfg.provider.model, "tier": cfg.provider.tier, "fast_listed": vision.auth.plan().and_then(|p| p.lists_fast(&cfg.provider.model)), "effort": cfg.provider.effort, "whole": whole, "execute": execute, "autostart": autostart, "elevated": input::we_are_elevated(), "displays": shown}));
+    log.ev("start", serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "variant": if cfg!(feature = "smart-interruptions") { "B" } else { "A" }, "provider": cfg.provider.name, "model": cfg.provider.model, "tier": cfg.provider.tier, "fast_listed": vision.auth.plan().and_then(|p| p.lists_fast(&cfg.provider.model)), "effort": cfg.provider.effort, "whole": whole, "execute": execute, "autostart": autostart, "elevated": input::we_are_elevated(), "displays": shown}));
     log.ev("settings", cfg.for_the_log());
     if sim.is_none() && screens {
         println!("显示器：{}，跟随前台窗口", view.displays().len());
@@ -630,7 +607,11 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends
-    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
+    let mut agent = Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory });
+    if agent.cfg.provider.api == config::Api::Custom && !testing && execute {
+        agent.set_programs(start_menu::local_programs().unwrap_or_default());
+    }
+    executor::until_let_go(agent.run(rx), number, executor).await;
     Ok(())
 }
 
@@ -639,9 +620,12 @@ fn main() -> Result<()> {
     let args = Args { rest: std::env::args().skip(1).collect() };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let guide = args.rest == ["guide"];
+    if let [flag, id] = args.rest.as_slice() && flag == "--local-speech-service" {
+        return app::start(false, Some(id.clone())).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
+    }
     if guide || args.rest.is_empty() {
         // nobody would see it anywhere else
-        return app::start(guide).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
+        return app::start(guide, None).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
     }
     use_terminal();
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(command(args))
@@ -681,6 +665,19 @@ async fn command(mut args: Args) -> Result<()> {
     }
     let (provider, auth) = (args.value("--provider")?, args.value("--auth")?.map(|a| auth_mode(&a)).transpose()?);
     let cfg = config::Config::load(&settings, provider.as_deref(), auth)?.beside(&home.0);
+    if args.flag("--validate-profile") {
+        let mut cfg = cfg;
+        if let Some(id) = args.value("--local-speech-service")? { cfg.use_local_speech(&id)?; }
+        args.done()?;
+        // Offline only: validate the actual adapter, never load an account or open an audio device.
+        if cfg.provider.api == config::Api::Custom { let _ = own_service(&cfg)?; }
+        let speech = cfg.transcriber().map_err(anyhow::Error::msg)?;
+        if let Some(to) = speech.as_ref().filter(|to| to.api == config::Api::Custom) { let _ = own_ears(to)?; }
+        println!("{}", serde_json::json!({"profile_valid":true, "variant": if cfg!(feature="smart-interruptions") { "B" } else { "A" },
+            "provider": cfg.provider.api.name(), "protocol":cfg.provider.format, "low":cfg.provider.effort=="low",
+            "speech":speech.map(|s| s.api.name()),"always":cfg.always(),"local_backup":cfg.local_speech.is_some()}));
+        return Ok(());
+    }
     proxy::set(cfg.proxy.clone());
     if own.is_none() {
         for f in home.prepare_for(&cfg.provider.name, cfg.provider.api)? {
@@ -722,7 +719,7 @@ async fn command(mut args: Args) -> Result<()> {
             let dir = args.rest.get(1).context("缺少图片目录")?.clone();
             {
                 let auth = authorize(&cfg).await?;
-                let service = own_service(&cfg, &auth, &vision::client()?).await?;
+                let service = own_service(&cfg)?;
                 bench::run(cfg, auth, service, prompts, Path::new(&meta), Path::new(&dir), limit).await
             }
         }

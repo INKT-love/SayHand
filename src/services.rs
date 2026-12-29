@@ -17,9 +17,25 @@ pub struct Service {
     /// The one that works, and the one that hears. Empty: none has been chosen yet.
     pub model: String,
     pub speech_model: String,
+    /// None keeps automatic format discovery; selecting a format never probes a service.
+    pub format: Option<crate::wire::Format>,
+    pub key_header: Option<String>,
+    pub max_output_tokens: Option<u32>,
+    pub effort: String,
+    /// auto, form, message, asked, line or ali_line. Independent of the work protocol.
+    pub speech_protocol: String,
+    /// An explicit spare. It is never selected as an automatic replacement.
+    pub backup: bool,
 }
 
 impl Service {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_options(self.key_header.as_deref(), self.max_output_tokens, &self.effort)?;
+        if !["", "auto", "form", "message", "asked", "line", "ali_line"].contains(&self.speech_protocol.as_str()) {
+            return Err("听写协议无效".into());
+        }
+        Ok(())
+    }
     pub fn key_name(id: &str) -> String {
         format!("{OURS}KEY_{}", id.to_ascii_uppercase())
     }
@@ -45,10 +61,28 @@ impl Service {
         host(&self.url)
     }
 
+    pub fn local(&self) -> bool {
+        read(&self.url).is_some_and(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())))
+    }
+
     /// Both addresses lead to the same place.
     pub fn is_at(&self, url: &str) -> bool {
         place(url).is_some_and(|p| place(&self.url) == Some(p))
     }
+}
+
+pub fn validate_options(header: Option<&str>, limit: Option<u32>, effort: &str) -> Result<(), String> {
+    if let Some(header) = header.filter(|s| !s.is_empty()) {
+        let name = reqwest::header::HeaderName::from_bytes(header.as_bytes()).map_err(|_| "API Key Header 名称无效")?;
+        if ["host", "content-length", "content-type", "transfer-encoding", "connection", "cookie"].contains(&name.as_str()) {
+            return Err("这个 Header 不能用来传递 API Key".into());
+        }
+    }
+    if limit == Some(0) { return Err("输出上限必须大于 0".into()); }
+    if !["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&effort) {
+        return Err("推理档位无效".into());
+    }
+    Ok(())
 }
 
 fn read(url: &str) -> Option<Url> {

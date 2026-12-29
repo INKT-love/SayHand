@@ -35,6 +35,9 @@ pub enum Trouble {
     NoMic,
     /// Nothing usable came from the model, again and again.
     Lost,
+    /// The relay might already have received a billable request.
+    Uncertain,
+    Effort,
     /// The user has set how much may be spent.
     Budget,
 }
@@ -59,6 +62,7 @@ impl Trouble {
         // a number that stands alone, and not one inside an id
         let code = |n: &str| low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == n);
         Some(match () {
+            _ if has(&["reasoning setting rejected"]) => Self::Effort,
             _ if has(&["订阅额度已用完", "usage_limit"]) => Self::Used,
             _ if has(&["login", "已退出登录", "登录被拒绝"]) => Self::Login,
             _ if has(&["insufficient_quota", "credit_balance", "spend_limit", "insufficient balance", "exceeded your current quota", "billing_hard_limit", "余额不足"]) || code("402") => Self::Money(api),
@@ -77,7 +81,7 @@ impl Trouble {
 
     /// Asking again does not help: the user has to do something first.
     pub fn lasts(self) -> bool {
-        matches!(self, Self::Key(_) | Self::Money(_) | Self::Used | Self::Login | Self::Region(_) | Self::Unfit)
+        matches!(self, Self::Key(_) | Self::Money(_) | Self::Used | Self::Login | Self::Region(_) | Self::Unfit | Self::Effort)
     }
 
     pub fn text(self) -> String {
@@ -101,6 +105,8 @@ impl Trouble {
             Self::Quiet(a) => t(format!("{} 没有回应", who(a)), format!("{} isn’t responding", who(a))),
             Self::Silent => t("麦克风没有声音", "No sound from the microphone").into(),
             Self::NoMic => t("无法使用麦克风", "The microphone can’t be used").into(),
+            Self::Effort => t("服务拒绝了当前推理档位", "Reasoning level rejected").into(),
+            Self::Uncertain => t("请求结果未知，未重发", "Request status unknown. Not resent").into(),
             Self::Lost => t("未能完成", "Couldn’t finish").into(),
             Self::Budget => t("已达到费用上限", "Spending limit reached").into(),
         }
@@ -108,13 +114,13 @@ impl Trouble {
 
     pub fn cure(self) -> Option<Cure> {
         Some(match self {
-            Self::Key(_) | Self::Login | Self::Region(_) | Self::Unfit | Self::Silent | Self::NoMic => Cure::Settings,
+            Self::Key(_) | Self::Login | Self::Region(_) | Self::Unfit | Self::Effort | Self::Silent | Self::NoMic => Cure::Settings,
             Self::Money(Api::DeepSeek) => Cure::Web("pay-deepseek"),
             Self::Money(Api::OpenAi) => Cure::Web("pay-api"),
             // where that is paid for is known to nobody here
             Self::Money(Api::Custom) => Cure::Again,
             Self::Used => Cure::Web("usage"),
-            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Quiet(_) | Self::Lost => Cure::Again,
+            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Quiet(_) | Self::Lost | Self::Uncertain => Cure::Again,
             Self::Budget => return None,
         })
     }

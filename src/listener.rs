@@ -26,14 +26,22 @@ const BOOK_EVERY: usize = 250;
 /// Whether to think first is known about 0.15 s after Live has handed over; without that answer it goes on after this long.
 const HOW_LATE: Duration = Duration::from_millis(500);
 
+#[path = "live_transcript.rs"]
+pub(crate) mod transcript;
+
 pub enum ListenEv {
     /// `sees`: Live also gets the screen and calls when something has to be done.
     Up { ms: u64, sees: bool },
+    #[cfg(test)]
     Heard { event: Option<String>, text: String, end_ms: u64 },
+    /// Wire input normalized as one versioned utterance; snapshots are never append-only deltas.
+    Transcript(transcript::Patch),
     /// What was said between two pauses, by somebody who writes it down afterwards. `more`: somebody is speaking already, or more is on its way.
     Words { text: String, began: Instant, ended: Instant, more: bool },
     /// Somebody speaks, or what they said is not written down yet.
     Coming(bool),
+    SpeechStarted { began: Instant },
+    TranscriptionFailed(String),
     /// `think`: what is asked takes finding out or planning before the first step.
     Decision { source: Option<String>, addressed: f64, actionable: f64, think: bool },
     /// The program Live thinks has to be opened now, and how probable it is that it has to be, and that the words are for us.
@@ -55,7 +63,7 @@ fn how(p: &Prompts) -> Value {
 /// What was chosen, and how probable it is. None: nothing.
 fn chosen(answer: &Value) -> Option<(String, f64)> {
     let c = answer["choice"].as_str().filter(|c| *c != "none")?;
-    let p = answer["probabilities"].as_array()?.iter().find(|p| p["value"] == c)?["probability"].as_f64()?;
+    let p = answer["probabilities"].as_array()?.iter().find(|p| p["value"] == c)?["probability"].as_f64().filter(|p| p.is_finite() && (0.0..=1.0).contains(p))?;
     Some((c.into(), p))
 }
 
@@ -240,6 +248,7 @@ impl Listener {
         // handed over, but not yet known how to go about it
         let mut handed: Option<(String, tokio::time::Instant)> = None;
         let mut late = Late::default();
+        let mut transcript = transcript::Stream::default();
         loop {
             tokio::select! {
                 // chunks queue up in the channel until the session has started, so the first words are not lost
@@ -305,22 +314,22 @@ impl Listener {
                             self.log.ev("behind", json!({"ms": audio.len() * 40}));
                             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64, sees });
                         }
-                        "session.input_transcript.delta" => on(ListenEv::Heard {
-                            event: e["event_id"].as_str().map(str::to_string),
-                            text: e["delta"].as_str().unwrap_or("").into(),
-                            end_ms: e["end_ms"].as_u64().unwrap_or(0),
-                        }),
+                        "session.input_transcript.delta" | "session.input_transcript.updated" | "session.input_transcript.done" | "session.input_transcript.completed" => {
+                            let overflowed = transcript.overflowed();
+                            if let Some(patch) = transcript.text(&e,Instant::now()) { on(ListenEv::Transcript(patch)); }
+                            if transcript.overflowed() && !overflowed { on(ListenEv::Warn("Live 转写内容过长，已忽略本段后续文字；请重新说一个短指令。".into())); }
+                        }
                         "session.output_transcript.delta" if sees => on(ListenEv::Said(e["delta"].as_str().unwrap_or("").into())),
                         "decision.event" => {
                             let answers = &e["event"]["decision"]["answers"];
                             let a = |name: &str| answers.as_array()?.iter().find(|a| a["name"] == name);
-                            let p = |name: &str| a(name)?["probability"].as_f64();
+                            let p = |name: &str| a(name)?["probability"].as_f64().filter(|p| p.is_finite() && (0.0..=1.0).contains(p));
                             let think = a("how").is_some_and(|a| a["choice"] == "think");
                             if handed.as_ref().is_some_and(|h| e["delegation_id"] == h.0.as_str()) {
                                 handed = None;
                                 on(ListenEv::Handed { think });
                             } else if let (Some(addressed), Some(actionable)) = (p("addressed"), p("actionable")) {
-                                let source = e["source_event_id"].as_str().map(str::to_string);
+                                let source = e["source_event_id"].as_str().or(e["event"]["source_event_id"].as_str()).map(str::to_string);
                                 // first, so that nobody is asked with a picture about a program that is being opened already
                                 match a("open_app").map(chosen) {
                                     Some(Some((name, sure))) => on(ListenEv::App { source: source.clone(), name, sure, addressed }),
@@ -458,7 +467,7 @@ mod tests {
         let mut names = vec![];
         for _ in 0..5 {
             names.push(match tokio::time::timeout(soon, evs.recv()).await.unwrap().unwrap() {
-                ListenEv::Heard { event, text, .. } => { assert_eq!(event.as_deref(), Some("heard-1")); text },
+                ListenEv::Transcript(patch) => { assert_eq!(patch.event.as_deref(), Some("heard-1")); patch.text },
                 ListenEv::Decision { source, addressed, actionable, think } => { assert_eq!(source.as_deref(), Some("heard-1")); format!("{addressed} {actionable} {think}") },
                 ListenEv::Handed { think } => format!("handed {think}"),
                 ListenEv::Said(t) => t,

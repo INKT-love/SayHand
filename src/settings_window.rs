@@ -2,7 +2,7 @@
 //! program, so it opens without the network. Everything here lives on a thread of its own that ends with the window, and with it goes all the
 //! memory the page needed.
 //! The library for WebView2 uses an older version of the windows crate. Only this file knows both.
-use crate::accounts::{Side, Who};
+use crate::accounts::{ServiceOptions, Side, Who};
 use crate::app::App;
 use crate::audio::{self, AudioEv, Source};
 use crate::auth::Auth;
@@ -57,6 +57,8 @@ const LOADS: u32 = 3;
 const LOST: u32 = WM_APP + 4;
 /// Something the page shows has turned out differently while it is open.
 const ANEW: u32 = WM_APP + 5;
+/// A runtime-only snapshot: it must not reread accounts or redraw a service draft.
+const SPEECH: u32 = WM_APP + 6;
 
 const HTML: &str = include_str!("../assets/settings.html");
 
@@ -129,6 +131,13 @@ pub fn refresh() {
     let h = OPEN.load(Ordering::SeqCst);
     if h > 0 {
         let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), ANEW, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub fn refresh_speech() {
+    let h = OPEN.load(Ordering::SeqCst);
+    if h > 0 {
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), SPEECH, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -336,6 +345,12 @@ impl Window {
         }
     }
 
+    fn speech(&self) {
+        if self.ready {
+            self.say(&json!({"say": "speech-status", "status": self.app.speech_status()}));
+        }
+    }
+
     /// Load the page, and look later whether it has come.
     fn load(&mut self) -> Result<()> {
         self.ready = false;
@@ -477,20 +492,24 @@ impl Window {
                 self.state();
             }
             "connect" => {
+                self.give_up();
                 let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
                 let mics = self.mics.clone().unwrap_or_default();
-                self.later(async move {
+                let request = m["request_id"].clone();
+                self.doing = Some(self.later(async move {
                     let (all, first) = (app.accounts(), !app.accounts().ready());
-                    match all.connect(side, who, &key).await {
+                    let reply = match all.connect(side, who, &key).await {
                         Ok(()) => connected(&app, &mics, side, who, first),
                         Err(why) => json!({"say": "failed", "why": why}),
-                    }
-                });
+                    };
+                    for_request(reply, request)
+                }));
             }
             "login" => {
                 self.give_up();
                 let fresh = m["fresh"].as_bool().unwrap_or(false);
                 let (app, mics) = (self.app.clone(), self.mics.clone().unwrap_or_default());
+                let request = m["request_id"].clone();
                 self.doing = Some(self.later(async move {
                     let first = !app.accounts().ready();
                     let done = async {
@@ -502,21 +521,31 @@ impl Window {
                         }
                         app.accounts().signed_in()
                     };
-                    match done.await {
+                    let reply = match done.await {
                         Ok(()) => connected(&app, &mics, Side::Work, Who::Plan, first),
                         Err(e) => {
                             let why = format!("{e:#}");
                             crate::say!("登录失败：{why}");
                             json!({"say": "failed", "why": why_not(&why), "cure": if other_account(&why) { "other" } else { "again" }})
                         }
-                    }
+                    };
+                    for_request(reply, request)
                 }));
             }
             "cancel" => self.give_up(),
             "test" => {
+                if m["confirmed"] != true {
+                    self.say(&for_request(tested(false, t("能力检测可能产生费用，请先勾选同意发送测试样本", "Capability detection may cost money; consent to the sample first"), ""), m["request_id"].clone()));
+                    return;
+                }
                 self.give_up();
                 let (Some(side), app, [id, url, key, model]) = (side, self.app.clone(), ["id", "url", "key", "model"].map(|k| s(k).to_string())) else { return };
-                self.doing = Some(self.later(async move { tried(&app, side, &id, &url, &key, &model).await }));
+                let Ok(options) = serde_json::from_value::<ServiceOptions>(m["options"].clone()) else {
+                    self.say(&for_request(tested(false, t("请检查服务参数", "Check the service options"), ""), m["request_id"].clone()));
+                    return;
+                };
+                let request = m["request_id"].clone();
+                self.doing = Some(self.later(async move { for_request(tried(&app, side, &id, &url, &key, &model, &options).await, request) }));
             }
             "models" => {
                 if let Some(a) = self.asking.take() {
@@ -526,9 +555,14 @@ impl Window {
                 self.asking = Some(self.later(async move { json!({"say": "models", "n": n, "names": offered(&app, side, &id, &url, &key).await.into_iter().map(|o| [o.id, o.full]).collect::<Vec<_>>()}) }));
             }
             "use" => {
+                self.give_up();
                 let Some(side) = side else { return };
                 let first = !self.app.accounts().ready();
-                match self.app.accounts().enter(side, s("id"), s("name"), s("url"), s("key"), s("model")) {
+                let options = match serde_json::from_value::<ServiceOptions>(m["options"].clone()) {
+                    Ok(options) => options,
+                    Err(_) => { self.say(&for_request(tested(false, t("请检查服务参数", "Check the service options"), ""), m["request_id"].clone())); return; }
+                };
+                match self.app.accounts().enter_with_options(side, s("id"), s("name"), s("url"), s("key"), s("model"), Some(&options)) {
                     Ok(id) => {
                         // only to be shown: it works without
                         if let Some(full) = m["full"].as_str() {
@@ -536,9 +570,9 @@ impl Window {
                         }
                         let mut done = connected(&self.app, self.mics.as_deref().unwrap_or_default(), side, Who::Custom, first);
                         done["id"] = id.into();
-                        self.say(&done);
+                        self.say(&for_request(done, m["request_id"].clone()));
                     }
-                    Err(e) => self.say(&tested(false, &format!("{e:#}"), "")),
+                    Err(e) => self.say(&for_request(tested(false, &format!("{e:#}"), ""), m["request_id"].clone())),
                 }
             }
             // whoever is at work finishes with the one from before
@@ -549,6 +583,23 @@ impl Window {
                     Err(e) => complain(&format!("{e:#}")),
                 }
                 self.state();
+            }
+            "resume-listening" => self.app.resume_listening(),
+            "resume-saved" => {
+                let status = self.app.speech_status();
+                if saved_tasks_match(m, &status) {
+                    self.app.resume_saved();
+                } else {
+                    self.speech();
+                }
+            }
+            "clear-saved" => {
+                let status = self.app.speech_status();
+                if m["confirmed"] == true && saved_tasks_match(m, &status) {
+                    self.app.clear_saved();
+                } else {
+                    self.speech();
+                }
             }
             "rename" => {
                 if let Err(e) = self.app.accounts().rename(s("id"), s("name")) {
@@ -679,6 +730,17 @@ fn tested(ok: bool, text: &str, bad: &str) -> Value {
     json!({"say": "tested", "ok": ok, "text": text, "bad": bad})
 }
 
+fn for_request(mut reply: Value, request: Value) -> Value {
+    reply["request_id"] = request;
+    reply
+}
+
+fn saved_tasks_match(message: &Value, status: &Value) -> bool {
+    message["expected_suspended"].as_u64().is_some()
+        && message["expected_suspended"] == status["suspended"]
+        && message["expected_resume_name"] == status["resume_name"]
+}
+
 /// The models a service of the user's own says it has. Empty: it does not say, or does not answer.
 async fn offered(app: &App, side: Side, id: &str, url: &str, key: &str) -> Vec<offers::Offer> {
     let (Ok(key), Ok(http)) = (app.accounts().key_for(id, url, key), crate::vision::client()) else { return vec![] };
@@ -711,7 +773,10 @@ async fn called_anew(app: &App) -> bool {
 }
 
 /// Try a service of the user's own: a few small questions, and what comes of them in one sentence.
-async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str) -> Value {
+async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &str, options: &ServiceOptions) -> Value {
+    if let Err(why) = crate::services::validate_options(Some(&options.key_header), options.max_output_tokens, &options.effort) {
+        return tested(false, &why, "");
+    }
     let key = match app.accounts().key_for(id, url, key) {
         Ok(k) => k,
         Err(why) => return tested(false, &why, "key"),
@@ -723,8 +788,8 @@ async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &st
     };
     // kept as soon as it is known: whoever uses this address and this model later need not find out again
     let done = match side {
-        Side::Work => probe::probe(&http, url, model, auth.as_ref(), |_| {}).await.map(|f| (f.text(), probe::keep(&f, url, model))),
-        Side::Hear => hearing::probe(&http, url, model, auth.as_ref()).await.map(|h| (h.text(), hearing::keep(&h, url, model))),
+        Side::Work => probe::probe_with(&http, url, model, auth.as_ref(), &options.wire(), |_| {}).await.map(|f| (f.text(), probe::keep(&f, url, model))),
+        Side::Hear => hearing::probe_configured(&http, url, model, &options.speech_protocol, auth.as_ref()).await.map(|h| (h.text(), hearing::keep(&h, url, model))),
     };
     match done {
         Ok((text, Ok(()))) => tested(true, &text, ""),
@@ -768,6 +833,7 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
     s["services"] = more(app, s["services"].take());
+    s["speech_status"] = app.speech_status();
     s
 }
 
@@ -857,6 +923,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         LOST => with(&mut |x| x.load_again()),
         ANEW => with(&mut |x| x.state()),
+        SPEECH => with(&mut |x| x.speech()),
         WM_SIZE => with(&mut |x| x.fill()),
         WM_SETFOCUS => with(&mut |x| x.focus()),
         WM_MOVE => with(&mut |x| drop(unsafe { x.controller.NotifyParentWindowPositionChanged() })),
@@ -1201,5 +1268,28 @@ mod tests {
             let name = part.split('"').next().unwrap();
             assert!(source.contains(&format!("\"{name}\" =>")), "{name}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod runtime_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_task_action_only_applies_to_the_list_the_user_saw() {
+        let action = json!({"expected_suspended": 2, "expected_resume_name": "整理文件"});
+        assert!(saved_tasks_match(&action, &json!({"suspended":2,"resume_name":"整理文件"})));
+        assert!(!saved_tasks_match(&action, &json!({"suspended":3,"resume_name":"整理文件"})));
+        assert!(!saved_tasks_match(&action, &json!({"suspended":2,"resume_name":"另一件任务"})));
+        assert!(!saved_tasks_match(&json!({}), &json!({"suspended":0,"resume_name":null})));
+    }
+
+    #[test]
+    fn asynchronous_results_retain_their_request_identity() {
+        let first = for_request(tested(true, "first", ""), json!(12));
+        let next = for_request(tested(false, "next", "model"), json!(13));
+        assert_eq!((first["request_id"].as_u64(), next["request_id"].as_u64()), (Some(12), Some(13)));
+        assert_eq!((first["say"].as_str(), next["bad"].as_str()), (Some("tested"), Some("model")));
     }
 }

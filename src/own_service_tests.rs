@@ -200,6 +200,8 @@ async fn what_came_of_it_is_written_down_once_it_is_over() {
     r.a.kept = Kept::new(Some(m.clone()));
     let places: Vec<(i32, i32)> = (1..=5).map(|n| (n * 100, 300)).collect();
     let asked = own(&mut r, Places::Thousandths, vec![clicks(&places), calls(&[("done", json!({}))]), calls(&[("change", json!({"remove": [], "add": []}))])], says("<think>嗯</think>三家报价填进了 报价.xlsx。")).await;
+    // Exercise the opt-in online summaries, including both background requests.
+    r.a.cfg.memory.relay_summaries = true;
     r.type_in("把三家的报价填进表里");
     r.until("the end", |r| r.a.task.finished.is_some()).await;
     r.a.end_task("完成");
@@ -415,16 +417,16 @@ async fn a_small_target_is_looked_at_once_more_before_it_is_pressed() {
     assert_eq!(did, ["click(1008, 540)"]);
     let q = questions(&asked);
     assert!(q.len() == 3 && q[1].to_string().contains("要点的是：保存图标"), "{}", q.len());
-    // no clear answer: the first look counts
+    // No usable coordinate: do not fall back to the original estimate.
     let mut all = steps();
     all[1] = calls(&[("point", json!({"x": 6000, "y": 500}))]);
     let mut r = held("own-twice-none", None);
     own(&mut r, Places::Thousandths, all, says("")).await;
     r.type_in("存一下");
-    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(960, 540)"]);
+    assert!(r.until("the end", |r| r.a.task.finished.is_some()).await.is_empty());
 }
 
-/// Something else would be pressed, so the model is told and looks again. If it is certain all the same, it may.
+/// Repeating a guess is not a new observation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_not_there_when_enlarged_is_not_pressed() {
     let no = || calls(&[("not_here", json!({}))]);
@@ -438,17 +440,17 @@ async fn what_is_not_there_when_enlarged_is_not_pressed() {
     let q = looking(&asked);
     assert!(q[1].to_string().contains("not carried out: enlarged, that place does not show “保存图标”"), "{}", q[1]);
     assert!(r.a.task.trouble == 0 && r.a.task.not_there.is_empty());
-    // it is certain
+    // the model tries the rejected point again
     let mut r = held("own-gone-certain", None);
     own(&mut r, Places::Thousandths, vec![on("保存图标", true, 500, 500), no(), on("保存图标", true, 503, 500), no(), done()], says("")).await;
     r.type_in("存一下");
     let did = r.until("the end", |r| r.a.task.finished.is_some()).await;
-    assert!(did.len() == 1 && did[0].starts_with("click(96"), "{did:?}");
-    // it goes on looking in vain: the third time counts
+    assert!(did.is_empty(), "no repeat at a refused point: {did:?}");
+    // three misses at different locations are not permission either
     let mut r = held("own-gone-thrice", None);
     own(&mut r, Places::Thousandths, vec![on("保存图标", true, 200, 500), no(), on("保存图标", true, 400, 500), no(), on("保存图标", true, 600, 500), no(), done()], says("")).await;
     r.type_in("存一下");
-    assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, ["click(1152, 540)"]);
+    assert!(r.until("the end", |r| r.a.task.finished.is_some()).await.is_empty());
     // what comes before it is done, what comes after it is not
     let mut r = held("own-gone-row", None);
     let asked = own(&mut r, Places::Thousandths, vec![row(500), no(), done()], says("")).await;
@@ -490,14 +492,14 @@ fn point(x: i32) -> Reply {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_precise_clicking_every_press_is_looked_at_first() {
     let row = calls(&[("act", json!({"steps": [{"do": "click", "target": "数字 1", "small": true, "x": 385, "y": 403}, {"do": "click", "target": "数字 2", "small": false, "x": 480, "y": 403}]}))]);
-    let script = vec![row, point(500), point(600), clicks(&[(385, 532)]), on("数字 9", false, 800, 900), calls(&[("not_here", json!({}))]), on("数字 9", false, 801, 900), done()];
+    let script = vec![row, point(500), point(600), clicks(&[(385, 532)]), on("数字 9", false, 800, 900), calls(&[("not_here", json!({}))]), on("数字 9", false, 801, 900), point(500), done()];
     let (r, events, asked) = precisely("own-precise", script).await;
     let log = r.written();
     let steps: Vec<_> = events.iter().filter(|e| e["ev"] == "step").map(|e| (e["pressed"].clone(), e["why"].is_null())).collect();
-    // a tenth of 480 pixels further on; and the last one is not looked at again, for the model insists on it
-    assert_eq!(steps, [(json!([740, 435]), true), (json!([970, 435]), true), (Value::Null, false), (Value::Null, true)], "{log}");
+    // A repeated point needs a fresh positive result. At the lower edge, the crop is clamped; its center is y=945.
+    assert_eq!(steps, [(json!([740, 435]), true), (json!([970, 435]), true), (Value::Null, false), (json!([1538, 945]), true)], "{log}");
     let kinds: Vec<_> = questions(&asked).iter().map(|q| if q["tools"].as_array().unwrap().len() > 3 { "whole" } else { "part" }).collect();
-    assert_eq!(kinds, ["whole", "part", "part", "whole", "whole", "part", "whole", "whole"], "what is called small is not looked at twice");
+    assert_eq!(kinds, ["whole", "part", "part", "whole", "whole", "part", "whole", "part", "whole"], "what is called small is not looked at twice");
     let q = looking(&asked);
     assert!(q[1].to_string().contains("it was found a little beside the place you gave"), "{}", q[1]);
     assert!(q[2].to_string().contains("the place is looked at enlarged, and for that its") && q[2].to_string().contains("右上角的关闭小叉"), "{}", q[2]);
@@ -517,5 +519,5 @@ async fn whoever_names_nothing_is_told_again_after_it_has_learned_it() {
         "step" => Some("pressed"),
         _ => None,
     }).collect();
-    assert_eq!(seen, ["told", "told", "pressed", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
+    assert_eq!(seen, ["told", "told", "told", "looked", "pressed", "told", "looked", "pressed"], "{}", r.written());
 }

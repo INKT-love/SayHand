@@ -18,13 +18,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod chat;
 mod messages;
 mod responses;
+mod gemini;
 #[cfg(test)]
 pub mod tests;
 
@@ -45,9 +46,142 @@ pub enum Format {
     #[default]
     Responses,
     /// OpenAI's older one, which nearly everybody offers.
+    #[serde(alias = "chat_completions", alias = "chat/completions")]
     Chat,
     /// Anthropic's.
     Messages,
+    #[serde(alias = "gemini", alias = "generateContent")]
+    GenerateContent,
+}
+
+/// Explicit transport overrides. These contain no credential values and do not imply that a service was tested.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub format: Option<Format>,
+    pub max_output_tokens: Option<u32>,
+    pub key_header: Option<String>,
+}
+
+/// Local measurements only. No address, headers, model text, images, arguments or credential values belong here.
+#[derive(Clone, Debug, Default)]
+pub struct RequestInfo {
+    pub id: u64,
+    pub history_items: usize,
+    pub history_bytes: usize,
+    pub input_items: usize,
+    pub input_bytes: usize,
+    pub removed_images: usize,
+    pub removed_image_bytes: usize,
+}
+
+type Report = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// Owned by one HTTP operation, including its stream. Dropping it records an uncertain cancellation.
+pub struct Transfer {
+    info: RequestInfo,
+    began: Instant,
+    sent: Option<Instant>,
+    request_bytes: usize,
+    submitted_bytes: usize,
+    attempt: u32,
+    headers_ms: Option<u64>,
+    first_event_ms: Option<u64>,
+    status: Option<u16>,
+    finished: bool,
+    report: Option<Report>,
+}
+
+impl Transfer {
+    pub fn new(info: RequestInfo) -> Self {
+        Self { info, began:Instant::now(), sent:None, request_bytes:0, submitted_bytes:0, attempt:0, headers_ms:None, first_event_ms:None, status:None, finished:false, report:None }
+    }
+
+    pub fn reporting(mut self, report: impl Fn(Value) + Send + Sync + 'static) -> Self { self.report=Some(Arc::new(report)); self }
+    pub fn details(&mut self, info: RequestInfo) { self.info=info; }
+    pub fn prepared(&mut self, bytes: usize) { self.request_bytes=bytes; }
+
+    pub fn sending(&mut self, bytes: usize) {
+        self.request_bytes=bytes;
+        self.submitted_bytes=self.submitted_bytes.saturating_add(bytes);
+        self.attempt+=1;
+        self.sent.get_or_insert_with(Instant::now);
+        self.headers_ms=None;
+        self.first_event_ms=None;
+        self.status=None;
+    }
+
+    pub fn headers(&mut self, response: &reqwest::Response) {
+        self.headers_ms=Some(self.elapsed());
+        self.status=Some(response.status().as_u16());
+    }
+
+    fn elapsed(&self) -> u64 { self.began.elapsed().as_millis() as u64 }
+
+    pub fn snapshot(&self, outcome: &'static str, unknown: bool) -> Value {
+        json!({"id":self.info.id,"transport":"http","byte_scope":"serialized_json_body","attempt":self.attempt,"request_bytes":self.request_bytes,"attempted_bytes":self.submitted_bytes,
+            "history_items":self.info.history_items,"history_bytes":self.info.history_bytes,"input_items":self.info.input_items,"input_bytes":self.info.input_bytes,
+            "removed_images":self.info.removed_images,"removed_image_bytes":self.info.removed_image_bytes,
+            "prepare_ms":self.sent.map(|sent|sent.saturating_duration_since(self.began).as_millis() as u64),
+            "headers_ms":self.headers_ms,"first_event_ms":self.first_event_ms,"total_ms":self.elapsed(),"http_status":self.status,
+            "outcome":outcome,"server_outcome_unknown":unknown})
+    }
+
+    pub fn finish(&mut self, outcome: &'static str, unknown: bool) -> Value {
+        let value=self.snapshot(outcome,unknown);
+        if !self.finished {
+            self.finished=true;
+            if let Some(report)=&self.report { report(value.clone()); }
+        }
+        value
+    }
+
+    fn rejected_attempt(&self) {
+        if let Some(report)=&self.report { report(self.snapshot("http_rejected",false)); }
+    }
+
+    fn event(&mut self, event: &mut Value) {
+        let kind=event["type"].as_str().unwrap_or("").to_string();
+        if kind != "alive" && !kind.is_empty() && self.first_event_ms.is_none() { self.first_event_ms=Some(self.elapsed()); }
+        let outcome=match kind.as_str() {
+            "response.completed"=>Some(("completed",false)),"response.incomplete"=>Some(("incomplete",false)),
+            "response.failed"=>Some(("failed",false)),"error"=>Some(("stream_error",true)),_=>None,
+        };
+        if let Some((outcome,unknown))=outcome {
+            let stats=self.finish(outcome,unknown);
+            // Never put measurements into `kept`, native output, or a request sent back to the provider.
+            if event["response"].is_object() { event["response"]["transport"]=stats; }
+            else { event["transport"]=stats; }
+        }
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(if self.sent.is_some() { "cancelled" } else { "not_sent" },self.sent.is_some());
+        }
+    }
+}
+
+impl Options {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_output_tokens == Some(0) { return Err("max_output_tokens 至少为 1".into()); }
+        if let Some(header) = &self.key_header {
+            let parsed = reqwest::header::HeaderName::from_bytes(header.as_bytes()).map_err(|_| "无效的 Key 请求头".to_string())?;
+            if ["host", "content-type", "content-length", "transfer-encoding", "connection", "cookie", "set-cookie"].contains(&parsed.as_str()) {
+                return Err("Key 请求头不能覆盖传输或 Cookie 请求头".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self, mut m: Manner) -> Manner {
+        if let Some(format) = self.format { m.format = format; }
+        m.max_output_tokens = self.max_output_tokens;
+        m.key_header = self.key_header.clone();
+        m
+    }
 }
 
 /// How a service is told how long to think. Nobody complains about the words of the others, and most don't listen to them either.
@@ -101,9 +235,12 @@ pub struct Manner {
     pub least: String,
     /// What it does not take.
     pub without: BTreeSet<Extra>,
+    pub max_output_tokens: Option<u32>,
+    pub key_header: Option<String>,
 }
 
 impl Format {
+    /// Formats whose endpoint does not embed a model name. Native Gemini is added by `addresses_for`.
     pub const ALL: [Self; 3] = [Self::Responses, Self::Chat, Self::Messages];
 
     fn path(self) -> &'static str {
@@ -111,12 +248,13 @@ impl Format {
             Self::Responses => "responses",
             Self::Chat => "chat/completions",
             Self::Messages => "messages",
+            Self::GenerateContent => "models",
         }
     }
 
     /// The field with everything that is said.
     pub fn field(self) -> &'static str {
-        if self == Self::Responses { "input" } else { "messages" }
+        match self { Self::Responses => "input", Self::GenerateContent => "contents", _ => "messages" }
     }
 
     /// Everything that can go along with a question in this language, in the order in which it can be done without.
@@ -125,6 +263,7 @@ impl Format {
             Self::Responses => &[Extra::Sealed, Extra::Unstored, Extra::Several, Extra::Forced, Extra::Thoughts],
             Self::Chat => &[Extra::Counts, Extra::Several, Extra::Forced, Extra::Thoughts],
             Self::Messages => &[Extra::Cache, Extra::Eager, Extra::Several, Extra::Forced, Extra::Thoughts],
+            Self::GenerateContent => &[Extra::Forced, Extra::Thoughts],
         }
     }
 }
@@ -159,7 +298,10 @@ pub fn base(written: &str) -> Result<(Url, Option<Format>), BadAddress> {
     }
     url.set_fragment(None);
     let path = url.path().trim_end_matches('/').to_string();
-    let said = Format::ALL.into_iter().find_map(|f| Some((path.strip_suffix(f.path())?.strip_suffix('/')?, f)));
+    let native = path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent");
+    let said = if native {
+        path.rfind("/models/").map(|at| (&path[..at], Format::GenerateContent))
+    } else { Format::ALL.into_iter().find_map(|f| Some((path.strip_suffix(f.path())?.strip_suffix('/')?, f))) };
     let (root, format) = match said {
         Some((root, f)) => (root, Some(f)),
         None => (path.strip_suffix("/models").unwrap_or(&path), None),
@@ -204,6 +346,11 @@ pub fn roots(base: &Url) -> Vec<Url> {
 /// Where a question may have to go, and in which language, the likeliest first.
 pub fn addresses(written: &str) -> Result<Vec<(Format, String)>, BadAddress> {
     let (base, said) = base(written)?;
+    if said == Some(Format::GenerateContent) {
+        let mut address = Url::parse(written.trim()).map_err(|_| BadAddress::Unreadable)?;
+        address.set_fragment(None);
+        return Ok(vec![(Format::GenerateContent, address.to_string())]);
+    }
     if let Some(f) = said {
         return Ok(vec![(f, under(&base, f.path()))]);
     }
@@ -212,6 +359,35 @@ pub fn addresses(written: &str) -> Result<Vec<(Format, String)>, BadAddress> {
         formats.rotate_right(1);
     }
     Ok(formats.into_iter().flat_map(|f| roots(&base).into_iter().map(move |r| (f, under(&r, f.path())))).collect())
+}
+
+/// Native Gemini embeds the selected model in the path. Other explicit formats keep normal root discovery.
+pub fn addresses_for(written: &str, model: &str, format: Option<Format>) -> Result<Vec<(Format, String)>, BadAddress> {
+    let (root, inferred) = base(written)?;
+    let chosen = format.or(inferred);
+    if chosen == Some(Format::GenerateContent) {
+        let streaming = !written.trim().split('?').next().unwrap_or("").trim_end_matches('/').ends_with(":generateContent");
+        let roots = if inferred.is_some() { vec![root] } else { roots(&root) };
+        return Ok(roots.into_iter().map(|r| (Format::GenerateContent, gemini_address(&r, model, streaming))).collect());
+    }
+    if let Some(format) = chosen {
+        let roots = if inferred.is_some() { vec![root] } else { roots(&root) };
+        return Ok(roots.into_iter().map(|r| (format, under(&r, format.path()))).collect());
+    }
+    let mut all = addresses(written)?;
+    all.extend(roots(&root).into_iter().map(|r| (Format::GenerateContent, gemini_address(&r, model, true))));
+    Ok(all)
+}
+
+fn gemini_address(base: &Url, model: &str, stream: bool) -> String {
+    let mut url = base.clone();
+    let method = if stream { "streamGenerateContent" } else { "generateContent" };
+    url.path_segments_mut().expect("HTTP URL").pop_if_empty().push("models").push(&format!("{}:{method}", model.trim_start_matches("models/")));
+    let query: Vec<_> = url.query_pairs().filter(|(k, _)| k != "alt").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    url.set_query(None);
+    url.query_pairs_mut().extend_pairs(query);
+    if stream { url.query_pairs_mut().append_pair("alt", "sse"); }
+    url.to_string().trim_end_matches('?').into()
 }
 
 // ---- questions ----
@@ -289,8 +465,21 @@ impl Manner {
             Format::Responses => responses::head(body, self),
             Format::Chat => chat::head(body, self),
             Format::Messages => messages::head(body, self),
+            Format::GenerateContent => gemini::head(body, self),
         };
-        self.deepen(&mut out, body["reasoning"]["effort"].as_str().unwrap_or(""));
+        if self.format != Format::GenerateContent { self.deepen(&mut out, body["reasoning"]["effort"].as_str().unwrap_or("")); }
+        if let Some(limit) = body["max_output_tokens"].as_u64().or(self.max_output_tokens.map(u64::from)) {
+            match self.format {
+                Format::Responses => out["max_output_tokens"] = json!(limit),
+                Format::Messages => out["max_tokens"] = json!(limit),
+                Format::GenerateContent => out["generationConfig"]["maxOutputTokens"] = json!(limit),
+                Format::Chat => {
+                    let model = body["model"].as_str().unwrap_or("");
+                    let reasoning = model.starts_with("gpt-6") || model.starts_with("gpt-5") || ["o1", "o3", "o4"].iter().any(|p| model.starts_with(p));
+                    out[if reasoning { "max_completion_tokens" } else { "max_tokens" }] = json!(limit);
+                }
+            }
+        }
         out
     }
 
@@ -306,6 +495,7 @@ impl Manner {
             Format::Responses => responses::said(input),
             Format::Chat => chat::said(input),
             Format::Messages => messages::said(input),
+            Format::GenerateContent => gemini::said(input),
         }
     }
 
@@ -317,6 +507,9 @@ impl Manner {
         }
         all.retain(|i| i["type"] != "reasoning");
         for i in &mut all {
+            if let Some(parts) = i.get_mut("parts").and_then(Value::as_array_mut) {
+                parts.retain(|p| p["thought"] != true && (p["thoughtSignature"].is_null() || p["functionCall"].is_object()));
+            }
             if let Some(blocks) = i.get_mut("content").and_then(Value::as_array_mut) {
                 blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
             }
@@ -337,13 +530,14 @@ impl Manner {
     pub fn signed(&self, r: RequestBuilder, auth: Option<&HeaderValue>) -> RequestBuilder {
         let r = if self.format == Format::Messages { r.header("anthropic-version", VERSION) } else { r };
         let Some(auth) = auth else { return r };
-        if self.format != Format::Messages || !self.with(Extra::OwnHeader) {
+        if self.key_header.is_none() && self.format != Format::GenerateContent && (self.format != Format::Messages || !self.with(Extra::OwnHeader)) {
             return r.header(AUTHORIZATION, auth.clone());
         }
+        if self.key_header.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("authorization")) { return r.header(AUTHORIZATION, auth.clone()); }
         let bare = auth.as_bytes().strip_prefix(b"Bearer ").unwrap_or(auth.as_bytes());
         let mut key = HeaderValue::from_bytes(bare).expect("a part of a valid header");
         key.set_sensitive(true);
-        r.header("x-api-key", key)
+        r.header(self.key_header.as_deref().unwrap_or(if self.format == Format::GenerateContent { "x-goog-api-key" } else { "x-api-key" }), key)
     }
 
     pub async fn post(&self, http: &reqwest::Client, address: &str, auth: Option<&HeaderValue>, body: Bytes) -> reqwest::Result<reqwest::Response> {
@@ -390,6 +584,18 @@ pub struct Service {
 }
 
 impl Service {
+    /// A manually selected format starts without a paid probe. Coordinates and timing are conservative assumptions, not measured capability.
+    pub fn manual(written: &str, model: &str, options: &Options) -> Result<Self, String> {
+        options.validate()?;
+        let format = options.format.ok_or_else(|| "请先选择接口格式或显式检测服务能力".to_string())?;
+        if model.trim().is_empty() { return Err("模型名称不能为空".into()); }
+        let candidates = addresses_for(written, model, Some(format)).map_err(|_| "无效的服务地址".to_string())?;
+        let address = candidates.first().ok_or_else(|| "无效的服务地址".to_string())?.1.clone();
+        let mut manner = options.apply(Manner::new(format));
+        manner.depth = match format { Format::Responses => Depth::Reasoning, Format::Chat | Format::GenerateContent => Depth::Effort, Format::Messages => Depth::Thinking };
+        manner.least = "none".into();
+        Ok(Self::new(&address, manner, (if format == Format::GenerateContent { Places::Thousandths } else { Places::Pixels }, false), false, 0))
+    }
     pub fn new(address: &str, manner: Manner, (places, large): (Places, bool), thinks: bool, ms: u64) -> Self {
         Self { address: address.into(), places, large, thinks, ms: ms.into(), manner: Mutex::new(manner) }
     }
@@ -400,7 +606,8 @@ impl Service {
 
     /// An answer about a picture has come. It may have been tried in a bad moment, and nobody tries it again as long as it works.
     pub fn answered(&self, ms: u64) {
-        self.ms.fetch_min(ms, Ordering::Relaxed);
+        if ms==0 { return; }
+        let _=self.ms.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|before|Some(if before==0 { ms } else { before.min(ms) }));
     }
 
     pub fn manner(&self) -> Manner {
@@ -408,19 +615,47 @@ impl Service {
     }
 
     /// Ask. `question`: as it is written in this manner. Services change: what one turns down by name today is left out from then on.
-    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, question: impl Fn(&Manner) -> Bytes) -> Result<Answering> {
+    pub async fn ask(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, question: impl FnMut(&Manner) -> Bytes) -> Result<Answering> {
+        self.ask_inner(http,auth,question,None).await
+    }
+
+    pub async fn ask_traced(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, question: impl FnMut(&Manner) -> Bytes, transfer: Transfer) -> Result<Answering> {
+        self.ask_inner(http,auth,question,Some(transfer)).await
+    }
+
+    async fn ask_inner(&self, http: &reqwest::Client, auth: Option<&HeaderValue>, mut question: impl FnMut(&Manner) -> Bytes, mut transfer: Option<Transfer>) -> Result<Answering> {
         let mut m = self.manner();
         loop {
-            let r = m.post(http, &self.address, auth, question(&m)).await?;
+            let body=question(&m);
+            if let Some(trace)=transfer.as_mut() { trace.sending(body.len()); }
+            let r = match m.post(http, &self.address, auth, body).await {
+                Ok(response)=>response,
+                Err(error)=>{ if let Some(trace)=transfer.as_mut() { trace.finish("transport_error",true); } return Err(error.into()); }
+            };
+            if let Some(trace)=transfer.as_mut() { trace.headers(&r); }
             let status = r.status();
             if status.is_success() {
                 *self.manner.lock().unwrap() = m.clone();
-                return Ok(Answering::new(r, m.format));
+                return Ok(Answering::new(r, m.format).with_transfer(transfer));
             }
             let text = r.text().await.unwrap_or_default();
             match m.minding(&text) {
-                Some(next) if matches!(status.as_u16(), 400 | 422) => m = next,
-                _ => bail!("HTTP {status}: {}", text.chars().take(300).collect::<String>()),
+                Some(next) if matches!(status.as_u16(), 400 | 422) => {
+                    // A bad value does not imply the entire field is unknown.
+                    // Dropping it here would silently cache the provider's default
+                    // reasoning mode for every later request.
+                    let low = text.to_lowercase();
+                    if next.depth != m.depth && ![
+                        "unknown_parameter", "unknown parameter", "unrecognized request argument", "unexpected keyword",
+                        "unrecognized field", "unknown field", "unsupported_parameter", "extra_forbidden", "未知参数", "未知字段",
+                    ].iter().any(|s| low.contains(s)) {
+                        if let Some(trace) = transfer.as_mut() { trace.finish("reasoning_rejected", false); }
+                        bail!("HTTP {status}: reasoning setting rejected; check the selected effort in settings");
+                    }
+                    if let Some(trace) = transfer.as_ref() { trace.rejected_attempt(); }
+                    m = next;
+                }
+                _ => { if let Some(trace)=transfer.as_mut() { trace.finish("http_rejected",false); } bail!("HTTP {status}: {}", text.chars().take(300).collect::<String>()); }
             }
         }
     }
@@ -493,6 +728,7 @@ enum Kind {
     Responses(responses::Reading),
     Chat(chat::Reading),
     Messages(messages::Reading),
+    GenerateContent(gemini::Reading),
 }
 
 /// An id that no other answer has. Those of the services are not always different from each other.
@@ -610,6 +846,7 @@ impl Reading {
             Format::Responses => Kind::Responses(responses::Reading::default()),
             Format::Chat => Kind::Chat(chat::Reading::default()),
             Format::Messages => Kind::Messages(messages::Reading::default()),
+            Format::GenerateContent => Kind::GenerateContent(gemini::Reading::default()),
         };
         Self { kind, over: false }
     }
@@ -642,6 +879,7 @@ impl Reading {
             (Kind::Responses(r), _) => r.take(v),
             (Kind::Chat(r), _) => r.take(v),
             (Kind::Messages(r), _) => r.take(v),
+            (Kind::GenerateContent(r), _) => r.take(v),
         };
         self.over |= out.last().is_some_and(last);
         out
@@ -656,6 +894,7 @@ impl Reading {
             // these say so themselves, and have not
             Kind::Responses(_) | Kind::Messages(_) => vec![cut_off()],
             Kind::Chat(r) => r.end(),
+            Kind::GenerateContent(r) => r.end(),
         }
     }
 
@@ -669,6 +908,7 @@ impl Reading {
             Kind::Responses(r) => r.at_once(v),
             Kind::Chat(r) => r.at_once(v),
             Kind::Messages(r) => r.at_once(v),
+            Kind::GenerateContent(r) => r.at_once(v),
         }
     }
 }
@@ -691,18 +931,59 @@ pub struct Answering {
     /// Something of a stream has come, so it is not an answer in one piece.
     streams: bool,
     over: bool,
+    data: Vec<String>,
+    data_bytes: usize,
+    transfer: Option<Transfer>,
 }
 
 impl Answering {
     pub fn new(r: reqwest::Response, format: Format) -> Self {
-        Self { reading: Reading::new(format), stream: Box::pin(r.bytes_stream()), buf: vec![], ready: VecDeque::new(), streams: false, over: false }
+        let streams = r.headers().get(CONTENT_TYPE).and_then(|h| h.to_str().ok()).is_some_and(|h| h.to_ascii_lowercase().contains("text/event-stream"));
+        Self { reading: Reading::new(format), stream: Box::pin(r.bytes_stream()), buf: vec![], ready: VecDeque::new(), streams, over: false, data: vec![], data_bytes: 0, transfer:None }
+    }
+
+    pub fn with_transfer(mut self, transfer: Option<Transfer>) -> Self { self.transfer=transfer; self }
+
+    fn event(&mut self) {
+        if self.data.is_empty() { return; }
+        let data = std::mem::take(&mut self.data).join("\n");
+        self.data_bytes = 0;
+        self.ready.extend(self.reading.line(format!("data:{data}").as_bytes()));
+    }
+
+    fn line(&mut self, line: &[u8]) -> Result<()> {
+        let line = std::str::from_utf8(line).context("流式回答不是 UTF-8")?.trim_end_matches(['\r', '\n']).trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            self.event();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            self.data_bytes = self.data_bytes.saturating_add(data.len() + 1);
+            if self.data_bytes > TOO_MUCH { bail!("回答事件过长"); }
+            self.data.push(data.into());
+        } else if line.starts_with(':') {
+            self.ready.extend(alive());
+        }
+        Ok(())
     }
 
     /// None: that was all.
     pub async fn next(&mut self) -> Result<Option<Value>> {
+        let result=self.next_inner().await;
+        if let Some(trace)=self.transfer.as_mut() {
+            match &result {
+                Ok(None)=>{ if !trace.finished { trace.finish("closed_early",true); } }
+                Err(_)=>{ trace.finish("transport_error",true); }
+                _=>{}
+            }
+        }
+        result
+    }
+
+    async fn next_inner(&mut self) -> Result<Option<Value>> {
         loop {
-            if let Some(v) = self.ready.pop_front() {
+            if let Some(mut v) = self.ready.pop_front() {
                 self.over |= last(&v);
+                if let Some(trace)=self.transfer.as_mut() { trace.event(&mut v); }
                 return Ok(Some(v));
             }
             if self.over {
@@ -714,17 +995,19 @@ impl Answering {
                     if self.buf.len() > TOO_MUCH {
                         bail!("回答过长");
                     }
-                    self.streams = self.streams || [&b"data:"[..], b"event:", b":", b"id:", b"retry:"].iter().any(|p| self.buf.trim_ascii_start().starts_with(p));
+                    let start = self.buf.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&self.buf).trim_ascii_start();
+                    self.streams = self.streams || [&b"data:"[..], b"event:", b":", b"id:", b"retry:"].iter().any(|p| start.starts_with(p));
                     while self.streams && let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = self.buf.drain(..=p).collect();
-                        self.ready.extend(self.reading.line(&line));
+                        self.line(&line)?;
                     }
                 }
                 None => {
                     self.over = true;
                     let rest = std::mem::take(&mut self.buf);
                     if self.streams {
-                        self.ready.extend(self.reading.line(&rest));
+                        self.line(&rest)?;
+                        self.event();
                         self.ready.extend(self.reading.end());
                     } else {
                         let v = serde_json::from_slice(&rest).ok().context("回答的不是 API")?;

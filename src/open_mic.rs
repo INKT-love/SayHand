@@ -8,6 +8,10 @@ use crate::transcriber::{self, Transcriber};
 use crate::voice::{self, Cut, Gate};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::collections::BTreeSet;
+
+const IN_FLIGHT: usize = 2;
+const WAITING: usize = 4;
 
 /// A line ends when nobody has spoken for this long.
 pub(super) const LINE_GAP: Duration = Duration::from_millis(900);
@@ -37,6 +41,7 @@ struct Piece {
     /// The pause after it was one.
     stands: bool,
     words: Option<Result<String, String>>,
+    sound: Option<Vec<i16>>,
 }
 
 /// Until the microphone is closed. Words are passed on in the order in which they were said. `gate`: with one for a held key all that was
@@ -46,7 +51,8 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
     let (mut pieces, mut number, mut open) = (VecDeque::<Piece>::new(), 0, true);
     let (mut speaking, mut began) = (false, Instant::now());
     // what the others know about it
-    let (mut told, mut failing) = (false, false);
+    let mut told = false;
+    let mut running = BTreeSet::new();
     // sound that turned out to be no words is no reason to wait for any
     let mut trusted = true;
     on(ListenEv::Up { ms: 0, sees: false });
@@ -61,57 +67,68 @@ pub(super) async fn listen(by: Arc<Transcriber>, mut sound: mpsc::UnboundedRecei
                 };
                 for cut in cuts {
                     match cut {
-                        Cut::Begun => (speaking, began) = (true, now - voice::LENGTH * voice::WORD as u32),
+                        Cut::Begun => {
+                            (speaking, began) = (true, now - voice::LENGTH * voice::WORD as u32);
+                            on(ListenEv::SpeechStarted { began });
+                        }
                         Cut::Try(sound, ago) => {
                             number += 1;
                             // after a hitch the sound of a while comes all at once
                             let ended = (now - voice::LENGTH * ago as u32).max(began);
-                            pieces.push_back(Piece { number, began, ended, stands: false, words: None });
-                            let (by, ledger, log, done) = (by.clone(), ledger.clone(), log.clone(), done.clone());
-                            // one that is taken back is read to its end too, for it has to be paid
-                            tokio::spawn(async move {
-                                let words = by.piece(&sound, &ledger).await;
-                                let mut e = json!({"piece": number, "ms": now.elapsed().as_millis() as u64, "after": ended.elapsed().as_millis() as u64, "seconds": sound.len() as f64 / audio::RATE as f64, "by": by.name()});
-                                match &words {
-                                    Ok(t) => e["text"] = log.private(t),
-                                    Err(why) => e["error"] = json!(why),
-                                }
-                                log.ev("written_down", e);
-                                let _ = done.send((number, words));
-                            });
+                            if pieces.len() >= IN_FLIGHT + WAITING {
+                                on(ListenEv::Coming(false));
+                                on(ListenEv::TranscriptionFailed(crate::ui::t("转写服务处理过慢，语音队列已满；已暂停聆听，请检查服务后重新开始。", "Transcription is too slow and its queue is full. Listening paused; check the service and start again.").into()));
+                                return;
+                            }
+                            pieces.push_back(Piece { number, began, ended, stands: false, words: None, sound: Some(sound) });
                         }
                         Cut::On => drop(pieces.pop_back()),
                         Cut::Stands => {
                             speaking = false;
-                            pieces.back_mut().expect("it was tried before").stands = true;
+                            if let Some(piece) = pieces.back_mut() { piece.stands = true; }
                         }
                     }
                 }
             }
             Some((n, words)) = written.recv() => {
+                running.remove(&n);
                 if let Some(p) = pieces.iter_mut().find(|p| p.number == n) {
+                    if let Err(error) = words {
+                        on(ListenEv::Coming(false));
+                        on(ListenEv::TranscriptionFailed(error));
+                        return;
+                    }
                     p.words = Some(words);
                 }
+                // A taken-back speculative cut has no authority over the newer utterance, even if it failed.
             }
         }
         while let Some(p) = pieces.pop_front_if(|p| p.stands && p.words.is_some()) {
             match p.words {
                 Some(Ok(text)) if text.chars().any(char::is_alphanumeric) => {
-                    (trusted, failing) = (true, false);
+                    trusted = true;
                     told = speaking || !pieces.is_empty();
                     on(ListenEv::Words { text, began: p.began, ended: p.ended, more: told });
-                }
-                Some(Err(e)) => {
-                    // once is enough until it works again
-                    if !std::mem::replace(&mut failing, true) {
-                        on(ListenEv::Warn(crate::ui::t(format!("这句话没能转成文字：{e}"), format!("Could not write that down: {e}"))));
-                    }
                 }
                 _ => trusted = false,
             }
         }
         if !open && pieces.is_empty() {
             return;
+        }
+        while running.len() < IN_FLIGHT {
+            let Some(piece) = pieces.iter_mut().find(|p| p.sound.is_some()) else { break };
+            let (number, began, ended, sound) = (piece.number, piece.began, piece.ended, piece.sound.take().unwrap());
+            running.insert(number);
+            let (by, ledger, log, done) = (by.clone(), ledger.clone(), log.clone(), done.clone());
+            tokio::spawn(async move {
+                let now = Instant::now();
+                let words = by.piece(&sound, &ledger).await;
+                let mut e = json!({"piece": number, "ms": now.elapsed().as_millis() as u64, "after": ended.elapsed().as_millis() as u64, "seconds": sound.len() as f64 / audio::RATE as f64, "by": by.name(), "began_ago_ms": began.elapsed().as_millis() as u64});
+                match &words { Ok(t) => e["text"] = log.private(t), Err(why) => e["error"] = json!(why) }
+                log.ev("written_down", e);
+                let _ = done.send((number, words));
+            });
         }
         let more = trusted && (speaking || !pieces.is_empty());
         if more != std::mem::replace(&mut told, more) {
@@ -131,9 +148,9 @@ pub struct SoFar {
 }
 
 /// What is said while a key is held, until it is let go. `so_far` gets all the words up to here after every pause, as long as more may come,
-/// and `coming` whether somebody speaks. None: part of it could not be written down.
-pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Option<String> {
-    let all = Mutex::new((vec![], true));
+/// and `coming` whether somebody speaks. A known failure is not a request to upload the recording again.
+pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<Vec<i16>>, over: Arc<AtomicBool>, ledger: Ledger, log: Log, (so_far, coming): (impl Fn(SoFar) + Sync, impl Fn(bool) + Sync)) -> Result<String, String> {
+    let all = Mutex::new((vec![], None));
     listen(by, sound, Gate::held(), ledger, log, |e| match e {
         ListenEv::Words { text, ended, more, .. } => {
             let words = {
@@ -146,13 +163,17 @@ pub(super) async fn along(by: Arc<Transcriber>, sound: mpsc::UnboundedReceiver<V
             }
         }
         ListenEv::Coming(more) => coming(more),
-        ListenEv::Warn(_) => all.lock().unwrap().1 = false,
+        ListenEv::Warn(error) | ListenEv::TranscriptionFailed(error) => all.lock().unwrap().1 = Some(error),
         _ => {}
     })
     .await;
-    let (all, went) = all.into_inner().unwrap();
-    went.then(|| transcriber::join(&all))
+    let (all, error) = all.into_inner().unwrap();
+    match error { Some(error) => Err(error), None => Ok(transcriber::join(&all)) }
 }
+
+#[cfg(test)]
+#[path = "asr_failure_tests.rs"]
+mod failure_tests;
 
 /// Everything else goes by what Live says and its `gate`. So what is at the line here is at that one there, and nothing and certainty stay what
 /// they are.
@@ -222,6 +243,13 @@ impl Agent {
         if began + DEAF < self.deaf_until {
             return;
         }
+        if self.on_interjection(text, began, ended, more) { return; }
+        self.on_regular_words(text, began, ended, more);
+    }
+
+    /// The unchanged v0.3 path, also used when a buffered B-only control prefix proves to be ordinary speech.
+    pub(super) fn on_regular_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool) {
+        ui::transcript(text);
         let gap = began.saturating_duration_since(self.task.last_heard) > LINE_GAP;
         let letters = |c: Option<char>| c.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
         let between = match self.task.heard.chars().last() {

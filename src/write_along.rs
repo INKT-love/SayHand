@@ -17,10 +17,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const CONNECT: Duration = Duration::from_secs(8);
-/// After the key was let go the last words take a moment. If they take longer than this, the recording is written down in another way.
+/// After the key was let go the last words take a moment. A timeout never resubmits its recording.
 const LAST_WORDS: Duration = Duration::from_secs(5);
-/// Whoever has spoken so short a time ago will most likely do so again, so a connection that was lost is made anew at once.
-const RECENT: Duration = Duration::from_secs(600);
 /// A word begins more softly than anything that is noticed, so this much from before goes along.
 const BEFORE: usize = RATE as usize * 3 / 10;
 /// Of the silence before the first word no more than this is kept.
@@ -48,7 +46,7 @@ pub struct Said {
 
 /// The line to the model, for one sentence after another.
 pub struct Along {
-    orders: mpsc::UnboundedSender<Option<Order>>,
+    orders: mpsc::Sender<Option<Order>>,
 }
 
 impl Along {
@@ -68,20 +66,20 @@ impl Along {
 
     /// The same over any other line. `more`: what else the model is to know.
     pub fn over(line: Open, more: Value, usd_per_hour: f64, key: Key, ledger: Ledger) -> Self {
-        let (orders, rx) = mpsc::unbounded_channel();
+        let (orders, rx) = mpsc::channel(2);
         tokio::spawn(Worker { line, more, usd_per_hour, key, ledger }.run(rx));
         Self { orders }
     }
 
     /// Open the connection ahead of the first word.
     pub fn warm(&self) {
-        let _ = self.orders.send(None);
+        let _ = self.orders.try_send(None);
     }
 
     /// `sound` ends when the key is let go. `so_far` gets all the words up to here whenever there are new ones.
     pub async fn write(&self, sound: mpsc::UnboundedReceiver<Vec<i16>>, so_far: impl Fn(String) + Send + Sync + 'static) -> Result<Said> {
         let (done, said) = oneshot::channel();
-        let _ = self.orders.send(Some(Order { sound, so_far: Box::new(so_far), done }));
+        self.orders.try_send(Some(Order { sound, so_far: Box::new(so_far), done })).map_err(|_| anyhow::anyhow!("转写繁忙或已停止，请重新开始说话"))?;
         said.await.context("转写已停止")?
     }
 }
@@ -95,8 +93,9 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(self, mut orders: mpsc::UnboundedReceiver<Option<Order>>) {
-        let (mut line, mut last): (Option<Socket>, Option<Instant>) = (None, None);
+    async fn run(self, mut orders: mpsc::Receiver<Option<Order>>) {
+        let mut line: Option<Socket> = None;
+        let mut retired = std::collections::VecDeque::<String>::new();
         loop {
             let order = tokio::select! {
                 o = orders.recv() => match o {
@@ -105,35 +104,29 @@ impl Worker {
                 },
                 _ = rest(line.as_mut()) => {
                     line = None;
-                    if last.is_some_and(|t| t.elapsed() < RECENT) {
-                        line = self.connect().await.ok();
-                        // one that is refused at once is not asked for again before somebody speaks
-                        last = last.filter(|_| line.is_some());
-                    }
                     continue;
                 }
             };
-            last = Some(Instant::now());
             let Some(Order { mut sound, so_far, mut done }) = order else {
                 if line.is_none() {
+                    retired.clear();
                     line = self.connect().await.ok();
                 }
                 continue;
             };
-            let (mut heard, mut seconds, kept) = (vec![], 0.0, line.is_some());
+            if done.is_closed() { continue; }
+            // Item IDs belong to one socket. A new service session may start its IDs at zero again.
+            if line.is_none() { retired.clear(); }
+            let (mut heard, mut seconds, mut item) = (vec![], 0.0, None);
             let said = tokio::select! {
-                r = async {
-                    let r = self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await;
-                    if r.is_ok() || !kept {
-                        return r;
-                    }
-                    // it had been there for a while, and may have been dead all the time
-                    line = None;
-                    self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await
-                } => Some(r),
+                r = self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far, &mut item, &retired) => Some(r),
                 // stopped in the meantime
                 _ = done.closed() => None,
             };
+            if let Some(item) = item {
+                retired.push_back(item);
+                if retired.len() > 128 { retired.pop_front(); }
+            }
             if seconds > 0.0 {
                 self.ledger.charge("transcribe", seconds / 3600.0 * self.usd_per_hour, json!({"model": self.line.model, "seconds": seconds}));
             }
@@ -143,10 +136,6 @@ impl Worker {
             }
             if let Some(said) = said {
                 let _ = done.send(said.map_err(|e| anyhow::anyhow!(self.key.redact(&format!("{e:#}")))));
-            }
-            if went && self.line.once() {
-                // the next sentence shall not have to wait for its own
-                line = self.connect().await.ok();
             }
         }
     }
@@ -158,15 +147,16 @@ impl Worker {
         Ok(ws)
     }
 
-    /// `heard`: all of it so far, for the case that it has to be told once more over another connection. `seconds`: what has to be paid for.
-    async fn serve(&self, line: &mut Option<Socket>, sound: &mut mpsc::UnboundedReceiver<Vec<i16>>, heard: &mut Vec<i16>, seconds: &mut f64, so_far: &(dyn Fn(String) + Send + Sync)) -> Result<Said> {
+    /// `heard`: buffered sound for this one attempt. `seconds`: what has to be paid for.
+    async fn serve(&self, line: &mut Option<Socket>, sound: &mut mpsc::UnboundedReceiver<Vec<i16>>, heard: &mut Vec<i16>, seconds: &mut f64, so_far: &(dyn Fn(String) + Send + Sync), item: &mut Option<String>, retired: &std::collections::VecDeque<String>) -> Result<Said> {
         if line.is_none() {
             *line = Some(self.connect().await?);
         }
         let ws = line.as_mut().expect("just made");
         let (mut told, mut open, mut ended) = (0, true, None);
         let before = *seconds;
-        let (mut words, mut item, mut slower) = (String::new(), None, Slower::to(self.line.rate()));
+        let (mut words, mut slower) = (String::new(), Slower::to(self.line.rate()));
+        let (mut ping, mut alive) = (tokio::time::interval(PING_EVERY), Instant::now());
         loop {
             // nothing leaves this computer before somebody has said something
             if told == 0 && heard.len() > SILENCE && !speaks(heard) {
@@ -200,12 +190,24 @@ impl Worker {
                     continue;
                 }
                 e = event(ws) => e?,
+                _ = ping.tick() => {
+                    if alive.elapsed() > PING_EVERY * 2 { bail!("转写连接无响应；未自动重传录音") }
+                    ws.send(Message::Ping(Default::default())).await?;
+                    continue;
+                }
                 _ = tokio::time::sleep_until((ended.unwrap_or_else(Instant::now) + LAST_WORDS).into()), if ended.is_some() => bail!("最后几个字没有等到"),
             };
+            alive = Instant::now();
+            let event_item = e["item_id"].as_str().filter(|i| !i.is_empty());
+            if event_item.is_some_and(|id| retired.iter().any(|old| old == id)) { continue; }
+            if item.as_deref().is_some_and(|current| event_item.is_some_and(|id| id != current)) { continue; }
             match self.line.told(&e, &mut words) {
-                Told::SoFar(words) if ended.is_none() => so_far(words),
-                Told::Item(i) => item = Some(i).filter(|i| !i.is_empty()),
-                Told::All(text) if ended.is_some() && item.as_deref().is_none_or(|i| e["item_id"] == i) => {
+                Told::SoFar(words) if ended.is_none() && item.as_deref().is_none_or(|i| event_item.is_none_or(|id| id == i)) => {
+                    if let Some(id) = event_item { item.get_or_insert_with(|| id.into()); }
+                    so_far(words);
+                }
+                Told::Item(i) if !i.is_empty() && !retired.contains(&i) => *item = Some(i),
+                Told::All(text) if ended.is_some() && item.as_deref().map_or(event_item.is_none(), |i| event_item == Some(i)) => {
                     let was = Some(words.trim().to_string()).filter(|w| *w != text);
                     return Ok(Said { text, ms: ended.expect("just looked").elapsed().as_millis() as u64, seconds: *seconds - before, before: was });
                 }
@@ -222,7 +224,7 @@ async fn event(ws: &mut Socket) -> Result<Value> {
         match ws.next().await {
             Some(Ok(Message::Text(t))) => return Ok(serde_json::from_str(&t)?),
             Some(Ok(Message::Close(c))) => bail!("连接断开：{}", c.map(|c| c.reason.to_string()).unwrap_or_default()),
-            Some(Ok(_)) => {}
+            Some(Ok(_)) => return Ok(Value::Null),
             Some(Err(e)) => return Err(e.into()),
             None => bail!("连接断开"),
         }
@@ -331,7 +333,7 @@ mod tests {
             let said = self.along.write(rx, move |t| all.lock().unwrap().push(t));
             let talk = async {
                 for s in sound {
-                    tx.send(s).unwrap();
+                    if tx.send(s).is_err() { break; }
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 drop(tx);
@@ -379,12 +381,12 @@ mod tests {
         let all: Vec<Value> = std::iter::from_fn(|| got.try_recv().ok()).collect();
         let sentences: Vec<u64> = all.iter().filter_map(|e| e["sentence"].as_u64()).collect();
         assert!(sentences.len() == 2 && sentences.iter().all(|n| (15_900..=16_000).contains(n)), "a second is 16000 samples there: {all:?}");
-        assert_eq!(all.iter().filter_map(|e| e["connection"].as_u64()).collect::<Vec<_>>(), [0, 1, 2], "each has its own, made ahead of time");
+        assert_eq!(all.iter().filter_map(|e| e["connection"].as_u64()).collect::<Vec<_>>(), [0, 1], "each explicit sentence gets one connection");
         assert!((d.ledger.spent().0 - 0.002).abs() < 1e-9, "{}", d.ledger.spent().0);
     }
 
     #[tokio::test]
-    async fn a_lost_connection_costs_no_words() {
+    async fn an_idle_lost_connection_is_reopened_only_for_new_speech() {
         // the first one breaks off after a sentence, the second in the middle of one
         let (url, mut got) = pretend(|n| (n == 0).then_some(1)).await;
         let d = desk("lost", &url);
@@ -392,7 +394,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(d.say(vec![speech(0.5), speech(0.5)]).await.unwrap().text, "字字。");
         let all: Vec<_> = std::iter::from_fn(|| got.try_recv().ok()).filter_map(|e| e["connection"].as_u64()).collect();
-        assert_eq!(all, [0, 1], "made anew before it was needed");
+        assert_eq!(all, [0, 1], "the next explicit recording opens one fresh connection");
         // nobody there at all
         let d = desk("nobody", "http://127.0.0.1:1/v1");
         assert!(d.say(vec![speech(0.5)]).await.is_err() && d.ledger.spent().0 == 0.0);
@@ -409,5 +411,70 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(300), said).await.is_err());
         }
         assert_eq!(d.say(vec![speech(0.5)]).await.unwrap().text, "字。");
+    }
+
+    #[tokio::test]
+    async fn interrupted_streams_do_not_reconnect_and_resend_their_recordings() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", tcp.local_addr().unwrap());
+        let (sent, mut got) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for n in 0.. {
+                let Ok((socket, _)) = tcp.accept().await else { return; };
+                let _ = sent.send(n);
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else { continue };
+                        let event: Value = serde_json::from_str(&text).unwrap();
+                        if n == 0 && event["type"] == "input_audio_buffer.append" { return; }
+                        if event["type"] == "input_audio_buffer.commit" {
+                            for event in [json!({"type":"input_audio_buffer.committed","item_id":"fresh"}), json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"fresh","transcript":"新的录音"})] {
+                                let _ = socket.send(Message::text(event.to_string())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let d = desk("no-resend", &url);
+        assert!(d.say(vec![speech(0.5), speech(0.5)]).await.is_err());
+        assert_eq!(got.recv().await.unwrap(), 0);
+        assert!(tokio::time::timeout(Duration::from_millis(100), got.recv()).await.is_err(), "no hidden retry or idle reconnect after an uncertain upload");
+        assert_eq!(d.say(vec![speech(0.5)]).await.unwrap().text, "新的录音");
+        assert_eq!(got.recv().await.unwrap(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn previous_stream_items_cannot_overwrite_the_next_recording() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", tcp.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = tcp.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut sentence = 0;
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else { continue };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["type"] != "input_audio_buffer.commit" { continue; }
+                if sentence > 0 {
+                    for event in [json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"old","delta":"迟到的旧字"}), json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"old","transcript":"旧录音"})] {
+                        socket.send(Message::text(event.to_string())).await.unwrap();
+                    }
+                }
+                let (item, text) = if sentence == 0 { ("old", "第一句") } else { ("new", "第二句") };
+                for event in [json!({"type":"input_audio_buffer.committed","item_id":item}), json!({"type":"conversation.item.input_audio_transcription.completed","item_id":item,"transcript":text})] {
+                    socket.send(Message::text(event.to_string())).await.unwrap();
+                }
+                sentence += 1;
+            }
+        });
+        let d = desk("retired-item", &url);
+        assert_eq!(d.say(vec![speech(0.5)]).await.unwrap().text, "第一句");
+        let next = d.say(vec![speech(0.5)]).await.unwrap();
+        assert_eq!(next.text, "第二句");
+        assert!(!next.before.as_deref().unwrap_or("").contains("旧"));
+        server.abort();
     }
 }
