@@ -39,6 +39,8 @@ use kept::{Kept, Wishes};
 #[path = "open_mic.rs"]
 mod open_mic;
 pub use open_mic::Meant;
+#[path = "live_decisions.rs"]
+mod live_decisions;
 
 /// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
 /// the second so much later.
@@ -776,6 +778,7 @@ pub struct Agent {
     pub tx: mpsc::UnboundedSender<Ev>,
     pub opts: Opts,
     hearing: Hearing,
+    live_decisions: live_decisions::Order,
     /// Presses of the key to talk with whose words have not been passed on yet.
     talks: VecDeque<Talk>,
     /// The last recording that could not be written down.
@@ -940,6 +943,7 @@ impl Agent {
             session: None,
             task: Task::new(1, matches!(hearing, Hearing::Held(_))),
             hearing,
+            live_decisions: Default::default(),
             talks: VecDeque::new(),
             unwritten: None,
             typing: String::new(),
@@ -1238,6 +1242,7 @@ impl Agent {
     // ---- session ----
 
     fn open_session(&mut self) {
+        self.live_decisions = Default::default();
         if self.ledger.exhausted() {
             say!("已达到费用上限（[budget]）");
             self.trouble(Trouble::Budget);
@@ -1456,16 +1461,31 @@ impl Agent {
                     self.after_the_break();
                 }
             }
-            ListenEv::Heard { text, end_ms } => self.on_heard(&text, end_ms),
+            ListenEv::Heard { event, text, end_ms } => {
+                if event.as_deref().is_some_and(|id| self.live_decisions.contains(id)) { return; }
+                let before = self.task.heard.len();
+                self.on_heard(&text, end_ms);
+                let end = (self.task.heard.len() > before).then_some(self.task.heard.len());
+                self.live_decisions.heard(event, self.task.id, end);
+            }
             ListenEv::Words { text, began, ended, more } => self.on_words(&text, began, ended, more),
             ListenEv::Coming(more) => self.on_coming(more),
-            ListenEv::Decision { addressed, actionable, think } => {
+            ListenEv::Decision { source, addressed, actionable, think } => {
+                let Some(end) = self.live_decisions.covered(source.as_deref(), self.task.id, self.task.heard.len()) else { return };
+                self.live_decisions.applied(source.as_deref());
+                self.task.judged = self.task.judged.max(end);
+                // A prefix must not authorize work on the later words, or overwrite their meaning.
+                if end < self.task.heard.len() { return; }
                 if !self.task.dealt_with() {
                     self.task.think = think;
                 }
                 self.on_decision(addressed, actionable)
             }
-            ListenEv::App { name, sure, addressed } => self.on_app(name, sure, addressed),
+            ListenEv::App { source, name, sure, addressed } => {
+                if self.live_decisions.covered(source.as_deref(), self.task.id, self.task.heard.len()) == Some(self.task.heard.len()) {
+                    self.on_app(name, sure, addressed);
+                }
+            }
             ListenEv::Handed { think } => self.on_delegated(think),
             ListenEv::Said(t) => {
                 let now = Instant::now();
@@ -1741,6 +1761,7 @@ impl Agent {
     fn forget_talk(&mut self) {
         self.task.forget_talk();
         let (id, len) = (self.task.id, self.task.heard.len());
+        self.live_decisions.forgot(id, len);
         if let Some(p) = &mut self.paused {
             p.1 = p.1.min(len);
         }
