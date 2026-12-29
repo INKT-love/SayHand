@@ -25,15 +25,15 @@ async fn speech_transcripts_reach_the_overlay() {
     let take = || received.try_iter().collect::<Vec<_>>();
     let mut r = rig("transcript-overlay");
     r.a.deaf_until -= Duration::from_secs(60);
-    r.a.on(Ev::Listen(1, ListenEv::Heard { text: "打开".into(), end_ms: 0 }));
-    r.a.on(Ev::Listen(1, ListenEv::Heard { text: " QQ".into(), end_ms: 0 }));
+    r.a.on(Ev::Listen(1, ListenEv::Heard { event: None, text: "打开".into(), end_ms: 0 }));
+    r.a.on(Ev::Listen(1, ListenEv::Heard { event: None, text: " QQ".into(), end_ms: 0 }));
     assert_eq!(take(), ["打开", "打开 QQ"], "Live deltas accumulate into one utterance");
     r.a.task.last_heard -= Duration::from_secs(2);
     r.a.on_heard("再打开记事本", 0);
     assert_eq!(take(), ["再打开记事本"], "a pause starts a new utterance");
     r.a.deaf_until = Instant::now() + Duration::from_secs(60);
     r.a.on_heard("刚才被取消的话", 0);
-    r.a.on(Ev::Listen(999, ListenEv::Heard { text: "旧会话".into(), end_ms: 0 }));
+    r.a.on(Ev::Listen(999, ListenEv::Heard { event: None, text: "旧会话".into(), end_ms: 0 }));
     assert!(take().is_empty(), "discarded and old-session speech never appears");
 
     r.a.deaf_until -= Duration::from_secs(120);
