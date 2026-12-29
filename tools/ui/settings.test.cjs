@@ -343,3 +343,36 @@ test("API error updates do not replace a partially edited provider form", () => 
   assert.equal(model.value,"edited-model");
   ui.close();
 });
+
+test("incremental Live phases are localized and change in place without creating tasks", () => {
+  for (const lang of ["zh", "en"]) {
+    const state = fixture(); state.lang = lang;
+    const ui = mount(state);
+    const phases = lang === "zh"
+      ? { listening: "实时聆听中", waiting: "正在听，等待明确指令", working: "边听边做", correcting: "已暂停，正在修正任务" }
+      : { listening: "Live listening", waiting: "Listening; waiting for a clear instruction", working: "Listening and working", correcting: "Paused; updating your request" };
+    const label = ui.find("app-status");
+    for (const [live_phase, expected] of Object.entries(phases)) {
+      ui.send("status", { status: { running: true, listening: true, live_phase, request_version: 3, first_action_ms: 120 } });
+      assert.equal(ui.find("app-status"), label);
+      assert.equal(label.textContent, expected);
+    }
+    assert.equal(ui.messages.some((m) => ["resume-task", "clear-tasks", "retry-voice"].includes(m.do)), false);
+    ui.close();
+  }
+});
+
+test("live progress cannot erase the independent voice draft or hide a connection failure", () => {
+  const ui = mount(); ui.click("live-settings");
+  ui.find("live-incremental-info");
+  ui.input("live-key", "unit-test-private-draft");
+  const key = ui.find("live-key");
+  ui.send("status", { status: { running: true, listening: true, live_phase: "correcting", request_version: 9 } });
+  assert.equal(ui.find("live-key"), key);
+  assert.equal(key.value, "unit-test-private-draft");
+  ui.close();
+  const home = mount();
+  home.send("status", { status: { running: true, offline: true, live_phase: "working" } });
+  assert.match(home.find("app-status").textContent, /连接中断/);
+  home.close();
+});

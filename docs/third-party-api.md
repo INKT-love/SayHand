@@ -126,6 +126,18 @@ Check model list sends only GET models. It starts no microphone or Live session 
 
 See `examples/third-party-live.toml`. The execution provider's `live` selects the voice model; `[live] url` and `key_env` independently select its service. `[live] model` remembers the voice model when returning from push-to-talk. Keys are stored with Windows DPAPI; changing the voice URL requires re-entering the key. When editing an execution API, select Independent Live enabled to keep its separate voice settings. Disabling Live returns to push-to-talk while keeping existing transcription settings.
 
+### Incremental Live execution
+
+Live input is merged into versioned turns. A clearly named application can open before the sentence ends while later details update the same task. Brief transcript bursts are coalesced; semantic commits for continued details are spaced at least 350 ms apart. This excludes recognition, network, and model latency and is not an end-to-end performance guarantee.
+
+Ordinary details let an already requested running step finish. Corrections and ASR rewrites cancel older plans and wait for actual or partial execution outcomes. Equal-length replacements also invalidate old plans; late response tails cannot replace current context. Live's explicit application-opening suggestions retain the quick path with the same semantic and version checks.
+
+While speech continues, explicitly requested app opening, pointer movement, and scrolling can start. Clicks, typing, shortcuts, dragging, and held keys wait for speech to settle and are replanned from a fresh screenshot instead of replaying cached actions. Consequential operations still require confirmation; corrections and task switches do not inherit an earlier approval. Only an explicit, confident temporary request saves the task. New speech awaiting a decision prevents automatic returns.
+
+Event IDs are deduplicated within a 128-event window. Decisions with source references bind to that source; negated or rewritten prefixes cannot start. Services without source references bind to the latest transcript and still depend on the model's judgment; arbitrary gateway event correlation cannot be guaranteed. A turn is limited to 16 KiB and overflow pauses execution instead of acting on truncated input. Disconnects fence stale execution; reconnects await new instructions or explicit resume.
+
+The island and Settings distinguish listening, waiting, working while listening, and correcting. Scheduling logs record versions, turns, lengths, and dispatch timing. `live_first_action.ms` measures from the first received transcript to first action dispatch, not microphone onset. Audio-only Live also receives current-task and execution-result summaries to distinguish details from temporary tasks. The Chinese acceptance checklist is in `incremental-live-checklist.zh-CN.md`.
+
 ## Hands-free with third-party APIs
 
 Hands-free detects speech and pauses locally, calls the configured transcription service, and sends the recognized text to the selected desktop model. It does not require OpenAI Realtime or switch to a cloud Live model. A compatible local service, such as a SenseVoice adapter, can keep raw audio on the PC.

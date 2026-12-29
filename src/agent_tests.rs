@@ -12,6 +12,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 #[path = "interruptions_tests.rs"]
 mod interruptions_tests;
+#[path = "incremental_tests.rs"]
+mod incremental_tests;
 
 struct Rig {
     a: Agent,

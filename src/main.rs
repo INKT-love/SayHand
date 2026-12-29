@@ -32,6 +32,7 @@ mod ledger;
 mod level_meter;
 mod listener;
 mod live_rtc;
+mod live_stream;
 mod log;
 mod memory;
 mod overlay;

@@ -73,6 +73,9 @@ pub struct Face {
     pub routing: bool,
     pub voice_error: Option<String>,
     pub voice_retry_available: bool,
+    pub live_phase: Option<String>,
+    pub request_version: u64,
+    pub first_action_ms: Option<u64>,
     pub pending_task: bool,
     /// Unfinished tasks held in memory, newest first when resumed.
     pub suspended: usize,

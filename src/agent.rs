@@ -42,6 +42,8 @@ pub use open_mic::Meant;
 #[path = "interruptions.rs"]
 mod interruptions;
 pub use interruptions::RoutedVoice;
+#[path = "incremental.rs"]
+mod incremental;
 
 /// Looks after a pause: a half sentence, a dictation or a risky request may be complete now. The first comes after `live.pause_ms`,
 /// the second so much later.
@@ -524,6 +526,7 @@ impl Task {
 #[derive(Clone)]
 struct Known {
     task: u64,
+    voice_version: u64,
     heard: usize,
     steps: usize,
     frame: Arc<Frame>,
@@ -891,6 +894,7 @@ pub struct Agent {
     /// What is kept about the user.
     kept: Kept,
     interruptions: interruptions::State,
+    incremental: incremental::State,
 }
 
 pub struct Parts {
@@ -1012,6 +1016,7 @@ impl Agent {
             warmed: now,
             kept: Kept::new(memory),
             interruptions: Default::default(),
+            incremental: Default::default(),
         }
     }
 
@@ -1147,6 +1152,12 @@ impl Agent {
         if let Some(error) = self.voice_failure_label() {
             return Some(self.at_the_top(&error, true, false));
         }
+        match self.live_status() {
+            Some("correcting") => return Some(self.at_the_top("已暂停，正在修正任务", true, false)),
+            Some("waiting") => return Some(self.at_the_top("正在听，等待明确指令", true, false)),
+            Some("working") if self.coming => return Some(self.at_the_top("边听边做", true, true)),
+            _ => {}
+        }
         if self.speech_held() {
             return Some(self.at_the_top(if self.coming { "已暂停，听你说" } else if self.voice_routing() { "已暂停，判断新指令" } else { "已暂停，识别新指令" }, true, false));
         }
@@ -1228,6 +1239,9 @@ impl Agent {
             routing: self.voice_routing(),
             voice_error: self.voice_failure(),
             voice_retry_available: self.voice_retry_available(),
+            live_phase: self.live_status().map(str::to_string),
+            request_version: self.incremental.version,
+            first_action_ms: self.incremental.first_action_ms,
             pending_task: self.task.engaged && self.task.finished.is_none() || self.suspended_tasks() > 0,
             suspended: self.suspended_tasks(),
             resume_name: self.resume_task_name(),
@@ -1464,6 +1478,7 @@ impl Agent {
     fn on_listen(&mut self, e: ListenEv) {
         match e {
             ListenEv::Up { ms, sees } => {
+                self.live_connection(true);
                 self.log.ev("ears_up", json!({"ms": ms, "sees": sees}));
                 let back = std::mem::take(&mut self.reconnects) > 0;
                 self.no_trouble();
@@ -1485,7 +1500,8 @@ impl Agent {
                     self.after_the_break();
                 }
             }
-            ListenEv::Heard { text, end_ms } => self.on_heard(&text, end_ms),
+            ListenEv::LiveText(text) => self.on_live_text(text),
+            ListenEv::LiveDecision(decision) => self.on_live_decision(decision),
             ListenEv::Words { text, began, ended, more } => self.on_words(&text, began, ended, more),
             ListenEv::Coming(more) => self.on_coming(more),
             ListenEv::SpeechStarted { began } => self.voice_started(began),
@@ -1508,6 +1524,7 @@ impl Agent {
                 self.log.ev("live_said", json!({"text": self.log.private(&t)}));
             }
             ListenEv::Warn(e) => {
+                self.live_connection(false);
                 self.voice_failed();
                 let open = self.open_mic();
                 say!("{}{e}", if open { "！" } else { "Live 错误：" });
@@ -1516,6 +1533,7 @@ impl Agent {
                 }
             }
             ListenEv::Down { error } => {
+                self.live_connection(false);
                 self.voice_finished(true);
                 self.session = None;
                 self.log.ev("ears_down", json!({"error": error}));
@@ -1687,7 +1705,7 @@ impl Agent {
         (self.task.addressed, self.stopped) = (addressed, false);
         let (id, spent) = (self.next_id(), self.ledger.model());
         self.task.begun.get_or_insert((now, spent));
-        let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: self.task.open, awaits: false, clearing: false, preferences: self.preferences(), asked: now };
+        let known = Known { task: self.task.id, voice_version: self.incremental.version, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: self.task.open, awaits: false, clearing: false, preferences: self.preferences(), asked: now };
         let basis = Basis { frame, foreground: self.foreground(), marks: self.ink.watch.rev(), insist: false };
         self.flights.insert(id, Flight::new(LIVE_APP, basis, known, true, None));
         let size = (1920, 1080);
@@ -1789,7 +1807,7 @@ impl Agent {
 
     /// Something Live should know about our work.
     fn tell(&self, what: &str) {
-        if let Some(s) = self.session.as_ref().filter(|s| s.sees) {
+        if let Some(s) = self.session.as_ref().filter(|s| s.sees || self.incremental.active) {
             let _ = s.notes.send(format!("双手：{}", clip(what, 300)));
         }
     }
@@ -1828,7 +1846,7 @@ impl Agent {
             return;
         }
         let Some(frame) = self.picture() else {
-            return if self.whole() || self.open_mic() { self.put_off(why) } else { say!("尚无画面") };
+            return if self.whole() || self.open_mic() || self.incremental.active { self.put_off(why) } else { say!("尚无画面") };
         };
         self.put_off = None;
         self.look_up_what_is_kept();
@@ -1884,7 +1902,7 @@ impl Agent {
         let told = self.head.as_ref().is_some_and(|h| h.known.clearing);
         let clearing = !told && !looks && self.head.as_ref().is_some_and(|h| h.tokens > full);
         let awaits = why == "next step" && self.task.steps.last().is_some_and(|s| s.text == Action::Wait { on: WaitFor::Screen }.describe());
-        let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: !back.is_empty(), think, open: self.task.open, awaits, clearing: told || clearing, preferences: self.preferences(), asked: self.looked };
+        let known = Known { task: self.task.id, voice_version: self.incremental.version, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: !back.is_empty(), think, open: self.task.open, awaits, clearing: told || clearing, preferences: self.preferences(), asked: self.looked };
         self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": took})), "screen": frame.display + 1, "think": think,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display);
@@ -2164,6 +2182,9 @@ impl Agent {
 
     /// The conversation goes on from this answer.
     fn adopt(&mut self, flight: u64, known: Known, at: Option<From>, calls: Vec<(String, String)>, tokens: u64) {
+        if self.incremental.active && (known.voice_version != self.incremental.version || known.task != self.task.id) {
+            return;
+        }
         if flight < self.interruptions.floor {
             return;
         }
@@ -2388,7 +2409,7 @@ impl Agent {
             self.flights.remove(&old);
         }
         let id = self.next_id();
-        let known = Known { task: self.task.id, heard: len, steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: self.task.open, awaits: false, clearing: false, preferences: self.preferences(), asked: Instant::now() };
+        let known = Known { task: self.task.id, voice_version: self.incremental.version, heard: len, steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false, open: self.task.open, awaits: false, clearing: false, preferences: self.preferences(), asked: Instant::now() };
         let basis = Basis { frame, foreground: self.foreground(), marks: seen.rev, insist: false };
         self.log.ev("ask", json!({"id": id, "why": "quick", "heard": self.task.heard.chars().count(), "images": 0}));
         let text = self.preferences_text() + &self.task.quick_prompt() + &Self::quick_marks(&seen);
@@ -2434,6 +2455,15 @@ impl Agent {
     }
 
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        if self.incremental.active && self.flights.get(&id).is_some_and(|f| f.known.voice_version != self.incremental.version || f.known.task != self.task.id) {
+            let version = self.incremental.version;
+            self.drop_flights(|f| f.known.voice_version != version);
+            return;
+        }
+        if self.flights.contains_key(&id) && self.defer_live_action(&e) {
+            self.drop_flights(|_| true);
+            return;
+        }
         // nobody else is at work, or this answer has been drawing so far
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let by_task = self.by_task();
@@ -3214,6 +3244,8 @@ impl Agent {
 
     /// `row`: comes right after another step of the same answer.
     fn begin(&mut self, action: Action, call: String, target: Option<Pressed>, row: bool) {
+        if self.live_blocked() { return; }
+        self.live_first_action();
         self.counter += 1;
         let id = self.counter as usize;
         let Some(a) = &mut self.acting else { return };
@@ -3646,7 +3678,7 @@ impl Agent {
         let now = Instant::now();
         self.show(now);
         self.work_in();
-        if self.poll_interruptions() {
+        if self.poll_live_at(now) || self.poll_interruptions() {
             self.show_bar();
             return;
         }

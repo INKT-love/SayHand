@@ -456,6 +456,11 @@ impl Agent {
         match t {
             Typed::Sofar(s) => self.typing = s,
             Typed::Line(words) => {
+                if self.incremental.active {
+                    self.cancel_live_input();
+                    self.incremental.version += 1;
+                    self.coming = false;
+                }
                 if self.session.is_none() {
                     // whoever has switched the listening off does not want the microphone because of a typed line
                     self.quiet = !self.whole();

@@ -27,9 +27,10 @@ const BOOK_EVERY: usize = 250;
 const HOW_LATE: Duration = Duration::from_millis(500);
 
 pub enum ListenEv {
+    LiveText(crate::live_stream::Text),
+    LiveDecision(crate::live_stream::Decision),
     /// `sees`: Live also gets the screen and calls when something has to be done.
     Up { ms: u64, sees: bool },
-    Heard { text: String, end_ms: u64 },
     /// What was said between two pauses, by somebody who writes it down afterwards. `more`: somebody is speaking already, or more is on its way.
     Words { text: String, began: Instant, ended: Instant, more: bool },
     /// Somebody speaks, or what they said is not written down yet.
@@ -57,6 +58,7 @@ fn how(p: &Prompts) -> Value {
 }
 
 /// What was chosen, and how probable it is. None: nothing.
+#[cfg(test)]
 fn chosen(answer: &Value) -> Option<(String, f64)> {
     let c = answer["choice"].as_str().filter(|c| *c != "none")?;
     let p = answer["probabilities"].as_array()?.iter().find(|p| p["value"] == c)?["probability"].as_f64()?;
@@ -66,7 +68,9 @@ fn chosen(answer: &Value) -> Option<(String, f64)> {
 /// Asked about the words after every new piece of them.
 fn triggers(p: &Prompts, apps: &[String]) -> Value {
     let ask = |name: &str| json!({"type": "predicate", "name": name, "instructions": p.question(&format!("live_{name}"))});
-    let mut questions = vec![ask("addressed"), ask("actionable"), how(p)];
+    let choices = ["ignore","update","temporary","resume","stop","wait"].map(|value| json!({"value":value,"description":p.question(&format!("live_route_{value}"))}));
+    let route = json!({"type":"choice","name":"route","instructions":p.question("live_route"),"choices":choices});
+    let mut questions = vec![ask("addressed"), ask("actionable"), how(p), route];
     if !apps.is_empty() {
         let choices: Vec<_> = std::iter::once("none").chain(apps.iter().map(String::as_str)).map(|a| json!({"value": a})).collect();
         questions.push(json!({"type": "choice", "name": "open_app", "instructions": p.question("live_open_app"), "choices": choices}));
@@ -244,6 +248,7 @@ impl Listener {
         // handed over, but not yet known how to go about it
         let mut handed: Option<(String, tokio::time::Instant)> = None;
         let mut late = Late::default();
+        let mut stream = crate::live_stream::Stream::default();
         loop {
             tokio::select! {
                 // chunks queue up in the channel until the session has started, so the first words are not lost
@@ -264,7 +269,7 @@ impl Listener {
                         self.ledger.charge("listener", m.per_min / 6.0, json!({"model": self.model.model, "seconds": 10}));
                     }
                 }
-                Some(n) = notes.recv(), if started && sees && !closing => {
+                Some(n) = notes.recv(), if started && !closing => {
                     wire.send(json!({"type": "session.thinking.append", "delegation_id": null, "content": n})).await?;
                 }
                 _ = tokio::time::sleep_until(handed.as_ref().map_or_else(tokio::time::Instant::now, |h| h.1)), if handed.is_some() => {
@@ -309,27 +314,21 @@ impl Listener {
                             self.log.ev("behind", json!({"ms": audio.len() * 40}));
                             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64, sees });
                         }
-                        "session.input_transcript.delta" => on(ListenEv::Heard {
-                            text: e["delta"].as_str().unwrap_or("").into(),
-                            end_ms: e["end_ms"].as_u64().unwrap_or(0),
-                        }),
+                        "session.input_transcript.delta" | "session.input_transcript.updated" | "session.input_transcript.done" | "session.input_transcript.completed" => {
+                            let overflowed = stream.overflowed();
+                            if let Some(text) = stream.text(&e, Instant::now()) { on(ListenEv::LiveText(text)); }
+                            if stream.overflowed() && !overflowed { on(ListenEv::Warn("Live 输入过长，已暂停；请重新开始语音会话".into())); }
+                        }
                         "session.output_transcript.delta" if sees => on(ListenEv::Said(e["delta"].as_str().unwrap_or("").into())),
                         "decision.event" => {
                             let answers = &e["event"]["decision"]["answers"];
                             let a = |name: &str| answers.as_array()?.iter().find(|a| a["name"] == name);
-                            let p = |name: &str| a(name)?["probability"].as_f64();
                             let think = a("how").is_some_and(|a| a["choice"] == "think");
                             if handed.as_ref().is_some_and(|h| e["delegation_id"] == h.0.as_str()) {
                                 handed = None;
                                 on(ListenEv::Handed { think });
-                            } else if let (Some(addressed), Some(actionable)) = (p("addressed"), p("actionable")) {
-                                // first, so that nobody is asked with a picture about a program that is being opened already
-                                match a("open_app").map(chosen) {
-                                    Some(Some((name, sure))) => on(ListenEv::App { name, sure, addressed }),
-                                    Some(None) => self.log.ev("live_app", json!({"name": null})),
-                                    None => {}
-                                }
-                                on(ListenEv::Decision { addressed, actionable, think });
+                            } else if let Some(decision) = stream.decision(&e) {
+                                on(ListenEv::LiveDecision(decision));
                             }
                         }
                         "session.delegation.created" => {
@@ -411,8 +410,8 @@ mod tests {
             let (mut heard, mut decided) = (false, false);
             while !heard || !decided {
                 match events.recv().await.expect("listener still connected") {
-                    ListenEv::Heard { text, .. } => { assert_eq!(text, "打开 QQ"); heard = true; }
-                    ListenEv::Decision { addressed, actionable, .. } => { assert_eq!((addressed, actionable), (0.99, 0.99)); decided = true; }
+                    ListenEv::LiveText(text) => { assert_eq!(text.text, "打开 QQ"); heard = true; }
+                    ListenEv::LiveDecision(d) => { assert_eq!((d.addressed, d.actionable), (0.99, 0.99)); decided = true; }
                     ListenEv::Down { .. } => panic!("listener disconnected before its decision"),
                     _ => {}
                 }
@@ -440,9 +439,9 @@ mod tests {
     fn live_is_asked_which_program_to_open() {
         let p = Prompts::default();
         let q = |apps: &[String]| triggers(&p, apps)[0]["decisions"]["questions"].as_array().unwrap().clone();
-        assert_eq!(q(&[]).len(), 3, "nobody has asked for it, and no name of a program leaves the PC");
+        assert_eq!(q(&[]).len(), 4, "routing sends no installed application names");
         let with = q(&["记事本".into(), "计算器".into()]);
-        assert_eq!(with[3]["choices"], json!([{"value": "none"}, {"value": "记事本"}, {"value": "计算器"}]));
+        assert_eq!(with[4]["choices"], json!([{"value": "none"}, {"value": "记事本"}, {"value": "计算器"}]));
         let a = |c: &str| json!({"name": "open_app", "choice": c, "probabilities": [{"value": "none", "probability": 0.13}, {"value": "记事本", "probability": 0.47}]});
         assert_eq!((chosen(&a("记事本")), chosen(&a("none")), chosen(&a("画图"))), (Some(("记事本".into(), 0.47)), None, None));
     }
@@ -518,8 +517,8 @@ mod tests {
         let mut names = vec![];
         for _ in 0..5 {
             names.push(match tokio::time::timeout(soon, evs.recv()).await.unwrap().unwrap() {
-                ListenEv::Heard { text, .. } => text,
-                ListenEv::Decision { addressed, actionable, think } => format!("{addressed} {actionable} {think}"),
+                ListenEv::LiveText(text) => text.text,
+                ListenEv::LiveDecision(d) => format!("{} {} {}", d.addressed, d.actionable, d.think),
                 ListenEv::Handed { think } => format!("handed {think}"),
                 ListenEv::Said(t) => t,
                 _ => "?".into(),

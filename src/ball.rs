@@ -289,6 +289,9 @@ fn short(text: &str) -> &str {
         "聆听中" => t("聆听中", "Listening"),
         "执行中" => t("执行中", "Working"),
         "正在转写" => t("识别中", "Transcribing"),
+        "边听边做" => t("边听边做", "Listening and working"),
+        "正在听，等待明确指令" => t("正在听，等待明确指令", "Listening; waiting for details"),
+        "已暂停，正在修正任务" => t("已暂停，正在修正任务", "Paused; updating your request"),
         "等待用户操作" => t("等待操作", "Your turn"),
         other => other,
     }

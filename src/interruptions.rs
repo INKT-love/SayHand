@@ -47,7 +47,7 @@ struct Saved {
 
 impl Agent {
     pub(super) fn speech_held(&self) -> bool {
-        self.interruptions.speech.is_some() || self.interruptions.resume
+        self.interruptions.speech.is_some() || self.interruptions.resume || self.live_blocked()
     }
 
     pub(super) fn voice_routing(&self) -> bool {
@@ -150,6 +150,7 @@ impl Agent {
     }
 
     pub(super) fn stop_interruptions(&mut self) {
+        self.cancel_live_input();
         self.interruptions.failure = None;
         self.interruptions.retry_words = None;
         self.interruptions.speech = None;
@@ -164,6 +165,7 @@ impl Agent {
         if self.resume_task_name().is_none() {
             return;
         }
+        self.cancel_live_input();
         self.interruptions.resume = true;
         self.interruptions.failure = None;
         self.interruptions.retry_words = None;
@@ -235,7 +237,7 @@ impl Agent {
         }
         let finished = self.task.finished.is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
         let free = self.acting.is_none() && self.marking.is_none() && self.flights.is_empty() && self.confirm.is_none();
-        if finished && free && self.temporary_task() && !self.stopped && !self.quiet && self.paused.is_none() && self.session.as_ref().is_some_and(|s| s.up) {
+        if finished && free && !self.coming && self.temporary_task() && !self.stopped && !self.quiet && self.paused.is_none() && self.session.as_ref().is_some_and(|s| s.up) {
             self.resume_saved_task(false);
         }
         false
@@ -315,7 +317,7 @@ impl Agent {
         ui::front(ui::Front::Note(failure.message(&self.cfg.provider.model)));
     }
 
-    fn apply_voice_decision(&mut self, words: &str, result: Result<Decision, String>) {
+    pub(super) fn apply_voice_decision(&mut self, words: &str, result: Result<Decision, String>) {
         let parsed = match result {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -372,10 +374,14 @@ impl Agent {
         self.paused = None;
         self.task.open = false;
         let now = Instant::now();
-        self.on_words(words, now, now, false);
+        if self.incremental.active {
+            self.take_down(words, now, now, 0);
+        } else {
+            self.on_words(words, now, now, false);
+        }
     }
 
-    fn route_local_interruption(&mut self, words: &str) -> bool {
+    pub(super) fn route_local_interruption(&mut self, words: &str) -> bool {
         let clean = voice_intent::normalized(words);
         if matches!(clean.as_str(), "清空所有任务" | "取消所有任务" | "全部取消" | "停止并清空任务" | "clearalltasks") {
             self.clear_voice_tasks();
@@ -452,7 +458,7 @@ impl Agent {
     }
 
     /// Mark unapproved operations explicitly; a return never inherits an old confirmation.
-    fn invalidate_interrupted_confirmation(&mut self) {
+    pub(super) fn invalidate_interrupted_confirmation(&mut self) {
         if let Some(c) = self.take_question()
             && let Some(step) = self.task.steps.iter_mut().find(|s| s.id == c.step)
         {
@@ -555,6 +561,9 @@ impl Agent {
 
     pub(super) fn interruption_notes(&self, why: &str) -> String {
         let mut note = String::new();
+        if self.incremental.active {
+            note += "\nThe client is merging live speech into this ONE versioned task. Work only on explicitly requested, complete steps. Do not infer unfinished names, conditions, destinations or message contents. Never repeat an already recorded operation. While the user is still speaking, open a clearly named app or inspect the screen; wait before clicks, typing, key chords or other changes whose meaning may be revised. Sending, deletion, purchases and external changes still require fresh confirmation. The client alone owns task suspension/return; do not invent a task queue.";
+        }
         if self.temporary_task() {
             note += "\nThis is a temporary voice request. Other tasks are saved by the client. Work only on the current request; do not continue a saved task yourself. Call done, or finish your reply, when this request is complete; the client will return to the saved task.";
             if let Some(saved) = self.interruptions.saved.last() {
