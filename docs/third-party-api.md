@@ -116,6 +116,16 @@ A single language uses the standard language form field; multilingual hints and 
 
 Third parties do not enable streaming transcription by default. If an existing settings file explicitly sets streaming_model, adjust it to the service's capabilities. Clicking the ball and typing lets you check the desktop model before configuring speech.
 
+## Independent live voice
+
+Settings → Independent live voice is available with DeepSeek, OpenAI, and custom execution models. A separate voice model continuously receives audio, transcribes it, and decides when to hand off; the selected vision/tool model keeps executing desktop tasks. Voice and execution can use different services, URLs, and keys. This uses the existing OpenAI Live protocol, not an ordinary chat endpoint or the Realtime transcription protocol.
+
+Enter the voice service URL, model (for example `gpt-live-1.2`), and key, then enable and save. Enabling starts a continuous microphone session, sends audio to that service, and incurs its usage charges. Screen sharing with the voice service is off by default and must be explicitly selected; the execution model still receives the screenshots it needs.
+
+Check model list sends only GET models. It starts no microphone or Live session and cannot certify WebSocket, Live session, or decision support. Connection failures do not switch to another paid provider. This reuses the project's existing Live session/decision flow; latency, interruption judgment, and task continuity still need validation against the chosen service. It does not guarantee all Skydive behavior.
+
+See `examples/third-party-live.toml`. The execution provider's `live` selects the voice model; `[live] url` and `key_env` independently select its service. `[live] model` remembers the voice model when returning from push-to-talk. Keys are stored with Windows DPAPI; changing the voice URL requires re-entering the key. When editing an execution API, select Independent Live enabled to keep its separate voice settings. Disabling Live returns to push-to-talk while keeping existing transcription settings.
+
 ## Hands-free with third-party APIs
 
 Hands-free detects speech and pauses locally, calls the configured transcription service, and sends the recognized text to the selected desktop model. It does not require OpenAI Realtime or switch to a cloud Live model. A compatible local service, such as a SenseVoice adapter, can keep raw audio on the PC.

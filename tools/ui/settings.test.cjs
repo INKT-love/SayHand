@@ -51,6 +51,67 @@ function mount(initial = fixture()) {
   return { dom, document, messages, errors, send, find, click, input, close() { assert.deepEqual(errors, []); dom.window.close(); } };
 }
 
+test("independent Live settings are available with both DeepSeek and a custom executor", () => {
+  for (const use of ["deepseek", "custom"]) {
+    const state = fixture(); state.use = use; state.acc.deepseek = true;
+    if (use === "custom") state.lang = "en";
+    const ui = mount(state);
+    ui.click("live-settings");
+    assert.equal(ui.find("live-model").value, "gpt-live-1.2");
+    assert.equal(ui.find("live-key").type, "password");
+    assert.equal(ui.find("live-watch").checked, false);
+    assert.match(ui.document.body.textContent, /Live.*\/v1\/live\/sessions/);
+    ui.click("live-enabled");
+    ui.input("live-url", "https://voice.example/v1");
+    ui.input("live-key", "unit-test-live");
+    ui.click("live-save");
+    const save = ui.messages.findLast((m) => m.do === "save-live");
+    assert.deepEqual(save.form, { enabled: true, url: "https://voice.example/v1", model: "gpt-live-1.2", key: "unit-test-live", watch: false });
+    assert.equal(ui.messages.filter((m) => m.do === "save-custom").length, 0);
+    state.live = { enabled: true, url: save.form.url, model: save.form.model, key_present: true, watch: false };
+    ui.send("live-saved", { state });
+    ui.click("live-settings");
+    assert.equal(ui.find("live-key").value, "");
+    ui.close();
+  }
+});
+
+test("Live checks are explicit and never save or start a microphone session", () => {
+  const ui = mount(); ui.click("live-settings");
+  ui.input("live-key", "unit-test-live");
+  ui.click("live-test");
+  assert.equal(ui.messages.filter((m) => m.do === "test-live").length, 1);
+  assert.equal(ui.messages.filter((m) => m.do === "save-live" || (m.do === "hear" && m.on)).length, 0);
+  ui.send("live-tested", { result: { ok: true, model_listed: true } });
+  assert.match(ui.find("live-feedback").textContent, /尚未验证/);
+  ui.close();
+});
+
+test("changing the independent voice URL requires re-entering its key", () => {
+  const state = fixture();
+  state.live = { enabled: true, url: "https://voice.example/v1", model: "voice-test", key_present: true, watch: false };
+  const ui = mount(state); ui.click("live-settings");
+  assert.equal(ui.find("live-save").disabled, false);
+  ui.input("live-url", "https://other.example/v1");
+  assert.equal(ui.find("live-save").disabled, true);
+  ui.input("live-key", "unit-test-new");
+  assert.equal(ui.find("live-save").disabled, false);
+  ui.send("failed", { why: "test validation error" });
+  assert.match(ui.document.body.textContent, /test validation error/);
+  assert.equal(ui.find("live-key").value, "unit-test-new");
+  ui.close();
+});
+
+test("editing an executor preserves the independent Live choice", () => {
+  const state = fixture(); state.custom.speech_mode = "live";
+  const ui = mount(state); ui.click("account");
+  assert.equal(ui.find("api-speech_mode").value, "live");
+  assert.equal(ui.document.getElementById("api-speech_key"), null);
+  ui.click("api-save");
+  assert.equal(ui.messages.findLast((m) => m.do === "save-custom").form.speech_mode, "live");
+  ui.close();
+});
+
 test("first-run connection page includes a working custom API entry", () => {
   const state = fixture();
   state.acc.custom = false;

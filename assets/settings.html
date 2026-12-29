@@ -210,6 +210,12 @@ Object.assign(WORDS.zh, {
   speechLocal: "本机转写", speechCloud: "云端 Live", speechMissing: "请先配置转写服务", typeToBegin: "点击状态岛输入文字",
   advanced: "高级选项", newProfile: "新增配置", profiles: "已有配置", manageApi: "第三方 API 与语音", apiIntro: "配置支持图片和工具调用的模型，Key 仅加密保存在本机。",
   protocolAuto: "从完整端点推断", speechDisabledHint: "当前只支持文字输入；可以在第三方 API 中配置语音。",
+  liveTitle: "独立实时语音", liveEnable: "为当前执行模型启用实时语音", liveAddress: "实时语音 API 地址", liveModel: "实时语音模型", liveSecret: "实时语音 API Key",
+  liveIntro: "实时语音负责持续听取和判断插话；桌面任务继续由当前选择的模型执行。可搭配 DeepSeek 或第三方 API。",
+  liveProtocol: "服务需兼容 OpenAI Live（/v1/live/sessions）。支持普通聊天接口或转写接口，并不代表支持 Live。",
+  liveAudio: "启用后，麦克风音频会持续发送给这里配置的服务，并按该服务规则计费。默认不向语音服务发送屏幕。",
+  liveWatch: "同时向实时语音服务发送屏幕", liveCheck: "检查模型列表", liveCheckInfo: "此检查只读取模型列表，不启动麦克风或 Live 会话；不能证明实时语音可用。",
+  liveSave: "保存语音配置", liveSaved: "实时语音配置已保存", liveConfigured: "已启用独立 Live", liveSeparate: "配置独立实时语音", liveKeep: "实时语音使用独立配置；此处不更改其地址或 Key。",
 });
 Object.assign(WORDS.en, {
   thirdParty: "Custom API", apiAddress: "API URL", apiModel: "Model name", apiProtocol: "API format", profileName: "Profile name",
@@ -231,6 +237,12 @@ Object.assign(WORDS.en, {
   speechLocal: "Local transcription", speechCloud: "Cloud Live", speechMissing: "Configure transcription first", typeToBegin: "Click the status island to type",
   advanced: "Advanced", newProfile: "New profile", profiles: "Saved profiles", manageApi: "Custom API and speech", apiIntro: "Choose a model supporting images and tools. Keys are encrypted on this PC.",
   protocolAuto: "Infer from full endpoint URL", speechDisabledHint: "Typing only. Configure speech on the custom API page to enable the microphone.",
+  liveTitle: "Independent live voice", liveEnable: "Enable Live for the current execution model", liveAddress: "Live API URL", liveModel: "Live model", liveSecret: "Live API key",
+  liveIntro: "Live keeps listening and recognizes interruptions. The selected desktop model continues executing tasks, including DeepSeek or a custom API.",
+  liveProtocol: "Requires the OpenAI Live protocol (/v1/live/sessions). Chat or transcription support alone does not imply Live support.",
+  liveAudio: "When enabled, microphone audio is continuously sent to this service and billed under its terms. Screen sharing with the voice service is off by default.",
+  liveWatch: "Also send the screen to the Live service", liveCheck: "Check model list", liveCheckInfo: "Reads only the model list; starts no microphone or Live session and does not verify Live compatibility.",
+  liveSave: "Save voice settings", liveSaved: "Live settings saved", liveConfigured: "Independent Live enabled", liveSeparate: "Configure independent live voice", liveKeep: "Live uses independent settings; its URL and key are kept separately.",
 });
 const ICON = {
   back: line("M11 3.5 5.5 9l5.5 5.5", "currentColor"),
@@ -380,6 +392,7 @@ const PAGES = {
       state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
       el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, state.use === "custom" ? w("thirdParty") + " · " + (state.custom?.name || "") : gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : state.acc.deepseek ? w("connected") : w("connect")), icon("more")),
       state.use === "custom" && el("button", { class: "row", id: "speech-settings", onclick: () => move({ page: "custom", from: "home", speechOpen: true }) }, el("span", {}, w("speechSection")), el("span", { class: "note" }, state.talk.typing_only ? w("off") : state.talk.local_speech ? w("speechLocal") : state.talk.cloud_live ? w("speechCloud") : w("saved")), icon("more")),
+      el("button", { class: "row", id: "live-settings", onclick: () => move({ page: "live" }) }, el("span", {}, w("liveTitle")), el("span", { class: "note" }, state.live?.enabled ? state.live.model : w("off")), icon("more")),
       el("div", { id: "voice-api-error", hidden: !state.status?.voice_error, style: "padding:10px 0;font-size:14px" },
         el("p", { id: "voice-api-message", role: "alert", class: "bad", style: "margin:0 0 8px;line-height:1.6" }, state.status?.voice_error || ""),
         text(w("retryVoice"), () => tell("retry-voice", { confirmed: true }), { id: "retry-voice", disabled: !state.status?.voice_retry_available }),
@@ -460,6 +473,7 @@ const PAGES = {
   },
 
   custom: () => customPage(),
+  live: () => livePage(),
 
   key: () => {
     const field = el("input", { id: "key", type: "password", "aria-label": "API Key", placeholder: "API Key", autocomplete: "off", spellcheck: "false", value: view.key || "", disabled: view.busy });
@@ -558,10 +572,12 @@ function customPage() {
     },
   }, (state.custom_profiles || []).map((value) => el("option", { value, selected: form.name === value }, value)), el("option", { value: "new", selected: !(state.custom_profiles || []).includes(form.name) }, w("newProfile"))));
   const speech = el("details", { class: "api-section", id: "speech-options", open: view.speechOpen || form.speech_mode !== "off" }, el("summary", {}, w("speechSection")),
-    select("speech_mode", "speechMode", [["off", "speechOff"], ["key", "speechKey"], ["open", "speechOpen"]]),
+    select("speech_mode", "speechMode", [["off", "speechOff"], ["key", "speechKey"], ["open", "speechOpen"], ["live", "liveConfigured"]]),
     el("p", { class: "api-hint" }, w("speechHelp")),
     form.speech_mode === "open" && el("p", { class: "api-hint", id: "handsfree-info" }, w("handsfreeInfo")),
-    form.speech_mode !== "off" && [
+    form.speech_mode === "live" && el("p", { class: "api-hint" }, w("liveKeep")),
+    text(w("liveSeparate"), () => move({ page: "live" }), { id: "api-live-settings" }),
+    ["key", "open"].includes(form.speech_mode) && [
       field("speech_url", "speechAddress", { type: "url", placeholder: "http://127.0.0.1:PORT/v1" }),
       field("speech_model", "speechModel", { placeholder: "sensevoice-int8-zh-en" }),
       field("speech_key", "speechSecret", { type: "password", placeholder: form.speech_key_present ? w("keyKept") : w("apiKey") }),
@@ -597,7 +613,39 @@ function customPage() {
   ];
 }
 
-const BACK = { first: () => "hello", mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => "talk", account: () => "home", prefs: () => "home", custom: () => view.from || "home", voice: () => (view.setup ? "" : "account"), key: () => view.from, login: () => view.from };
+function livePage() {
+  const form = view.live || (view.live = { enabled: false, url: "https://api.openai.com/v1", model: "gpt-live-1.2", watch: false, ...state.live, key: "" });
+  const busy = view.busy || view.liveBusy;
+  const ready = () => !!(form.url.trim() && form.model.trim() && (form.key.trim() || (form.key_present && form.url.trim().replace(/\/+$/, "") === state.live?.url?.trim().replace(/\/+$/, ""))));
+  const payload = () => Object.fromEntries(["enabled", "url", "model", "key", "watch"].map((k) => [k, form[k]]));
+  const refresh = () => {
+    document.getElementById("live-save").disabled = !!busy || (form.enabled && !ready());
+    document.getElementById("live-test").disabled = !!busy || !ready();
+  };
+  const field = (key, label, type = "text") => el("label", { class: "api-label" }, w(label), el("input", {
+    id: "live-" + key, type, value: form[key], autocomplete: "off", spellcheck: "false", disabled: !!busy,
+    "aria-label": w(label), placeholder: key === "key" && form.key_present ? w("keyKept") : "",
+    oninput: (e) => { form[key] = e.target.value; view.liveResult = null; document.getElementById("live-feedback").replaceChildren(); refresh(); },
+  }));
+  const check = (key, label) => el("label", { class: "api-hint" }, el("input", {
+    id: "live-" + key, type: "checkbox", checked: form[key], disabled: !!busy,
+    onchange: (e) => { form[key] = e.target.checked; refresh(); },
+  }), " ", w(label));
+  return [
+    el("h1", {}, w("liveTitle")), el("p", { class: "api-hint" }, w("liveIntro")),
+    el("div", { class: "api-form" }, check("enabled", "liveEnable"),
+      el("p", { class: "api-hint" }, w("liveProtocol")),
+      field("url", "liveAddress", "url"), field("model", "liveModel"), field("key", "liveSecret", "password"),
+      el("p", { class: "api-hint" }, w("liveAudio")), check("watch", "liveWatch"),
+      go(w(view.liveBusy ? "testing" : "liveCheck"), () => { tell("test-live", { form: payload() }); view.liveBusy = true; draw(); }, { id: "live-test", class: "go plain", disabled: !!busy || !ready() }),
+      el("p", { class: "api-hint" }, w("liveCheckInfo")),
+      el("div", { id: "live-feedback" }, view.liveResult && el("p", { class: "api-result " + (view.liveResult.ok ? "ok" : "bad"), role: view.liveResult.ok ? "status" : "alert" }, view.liveResult.ok ? w(view.liveResult.model_listed ? "testOk" : "modelUnlisted") : view.liveResult.why)),
+      view.wrong && el("p", { class: "bad", role: "alert" }, view.wrong),
+      go(w(view.busy ? "saving" : "liveSave"), () => { tell("save-live", { form: payload() }); view.busy = true; view.wrong = ""; draw(); }, { id: "live-save", disabled: !!busy || (form.enabled && !ready()) })),
+  ];
+}
+
+const BACK = { first: () => "hello", mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => "talk", account: () => "home", prefs: () => "home", custom: () => view.from || "home", live: () => "home", voice: () => (view.setup ? "" : "account"), key: () => view.from, login: () => view.from };
 const SKIP = { first: "mic", mic: "talk", talk: "ready" };
 
 // An account is there and everything about it has been asked.
@@ -660,6 +708,12 @@ function move(to) {
   if (to.page === "account" && to.look === "custom") to = { ...to, page: "custom", from: "home" };
   if (view.grab) tell("grab", { on: false });
   const from = view.page;
+  if (from === "live" && to.page && to.page !== from) {
+    if (view.live) view.live.key = "";
+    view.live = null;
+    view.liveResult = null;
+    view.liveBusy = false;
+  }
   if (from === "custom" && to.page && to.page !== from) {
     if (view.api) { view.api.key = ""; view.api.speech_key = ""; }
     view.api = null;
@@ -792,8 +846,10 @@ const SAYS = {
     move({ page: view.from === "first" ? "home" : view.from });
   },
   failed(m) {
-    if (["key", "login", "custom"].includes(view.page)) move({ busy: false, wrong: m.why });
+    if (["key", "login", "custom", "live"].includes(view.page)) move({ busy: false, wrong: m.why });
   },
+  "live-saved"(m) { state = m.state; move({ page: "home", said: w("liveSaved") }); },
+  "live-tested"(m) { if (view.page === "live") { view.liveBusy = false; view.liveResult = m.result; draw(); } },
   "custom-tested"(m) {
     if (view.page !== "custom") return;
     view.apiBusy = "";

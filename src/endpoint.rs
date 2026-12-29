@@ -112,6 +112,7 @@ pub fn at(base: &str, path: &str) -> String {
         }
     } else {
         for suffix in [
+            "/live/sessions",
             "/audio/transcriptions",
             "/chat/completions",
             "/realtime/calls",

@@ -425,6 +425,32 @@ impl Window {
                     }
                 });
             }
+            "save-live" => {
+                let form = serde_json::from_value::<crate::accounts::LiveAccount>(m["form"].clone());
+                let result = form.map_err(|_| t("请检查实时语音表单", "Check the Live form").to_string())
+                    .and_then(|form| self.app.accounts().save_live(form));
+                match result {
+                    Ok(()) => {
+                        self.app.changed(false);
+                        self.say(&json!({"say":"live-saved", "state":state_of(&self.app, &self.mics.clone().unwrap_or_default())}));
+                    }
+                    Err(why) => self.say(&json!({"say":"failed", "why":why})),
+                }
+            }
+            "test-live" => {
+                let form = serde_json::from_value::<crate::accounts::LiveAccount>(m["form"].clone());
+                let app = self.app.clone();
+                self.later(async move {
+                    let result = match form {
+                        Ok(form) => app.accounts().test_live(form).await,
+                        Err(_) => Err(t("请检查实时语音表单", "Check the Live form").into()),
+                    };
+                    match result {
+                        Ok(result) => json!({"say":"live-tested", "result":result}),
+                        Err(why) => json!({"say":"live-tested", "result":{"ok":false,"why":why}}),
+                    }
+                });
+            }
             "save-custom" => {
                 let form = serde_json::from_value::<crate::accounts::CustomAccount>(m["form"].clone());
                 let result = form.map_err(|_| t("请检查第三方 API 表单", "Check the third-party API form").to_string()).and_then(|form| self.app.accounts().save_custom(form));

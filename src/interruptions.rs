@@ -161,7 +161,7 @@ impl Agent {
     }
 
     pub(super) fn request_task_resume(&mut self) {
-        if !self.cfg.handsfree() || self.resume_task_name().is_none() {
+        if self.resume_task_name().is_none() {
             return;
         }
         self.interruptions.resume = true;
@@ -184,7 +184,7 @@ impl Agent {
     }
 
     pub(super) fn poll_interruptions_at(&mut self, now: Instant) -> bool {
-        if !self.cfg.handsfree() {
+        if !self.cfg.handsfree() && !self.speech_held() && self.interruptions.saved.is_empty() {
             return false;
         }
         if self.speech_held() && self.reopen.is_some_and(|at| now >= at) {

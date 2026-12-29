@@ -1,0 +1,24 @@
+# Independent voice and execution services. Replace the execution URL/model.
+# Store real keys using Settings, environment variables, or an adjacent .env.
+# The voice service must implement OpenAI Live, not just a chat endpoint.
+[model]
+provider = "thirdparty"
+
+[provider.thirdparty]
+api = "openai"
+endpoint = "chat_completions"
+url = "https://execution.example/v1"
+model = "YOUR_VISION_MODEL"
+key_env = "THIRD_PARTY_API_KEY"
+websocket = false
+effort = "low"
+think = "low"
+live = "gpt-live-1.2"
+# Live receives audio itself; a separate batch ASR service is not required.
+transcribe = ""
+
+[live]
+url = "https://api.openai.com/v1"
+model = "gpt-live-1.2"
+key_env = "SAYHAND_LIVE_API_KEY"
+watch = false

@@ -264,7 +264,7 @@ impl Default for Provider {
     }
 }
 
-section!(LiveLines { watch: bool = false, decide: String = "gpt-6-luna".into(), gate: f64 = 0.6, deepseek_gate: f64 = 0.5, act_gate: f64 = 0.3, open_apps: bool = false, open_gate: f64 = 0.8, ask_every_ms: u64 = 1000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
+section!(LiveLines { model: Option<String> = None, watch: bool = false, decide: String = "gpt-6-luna".into(), gate: f64 = 0.6, deepseek_gate: f64 = 0.5, act_gate: f64 = 0.3, open_apps: bool = false, open_gate: f64 = 0.8, ask_every_ms: u64 = 1000, pause_ms: u64 = 700, open_task: bool = true, task_talk_s: u64 = 120, task_quiet_s: u64 = 600, url: Option<String> = None, key_env: Option<String> = None });
 
 /// How the model that listens is reached, and what it does.
 #[derive(Clone, Debug, Default)]
@@ -527,7 +527,8 @@ impl Config {
     /// What can be read, but cannot work.
     fn check(&self) -> Result<(), String> {
         let (b, live) = (&self.provider, self.duplex());
-        let transcriber = if self.typing_only() { None } else { Some(self.transcriber()?) };
+        // Live has its own audio input and credentials; it does not need an ASR provider.
+        let transcriber = if self.typing_only() || live.is_some() { None } else { Some(self.transcriber()?) };
         let section = format!("[provider.{}]", b.name);
         if b.live.eq_ignore_ascii_case(DEEPSEEK) && b.api != Api::DeepSeek {
             return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 DeepSeek 的模型；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));

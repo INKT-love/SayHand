@@ -15,6 +15,23 @@ use std::time::Duration;
 
 const CUSTOM: &str = "thirdparty";
 
+/// Independent listening service. Secrets are accepted once and never returned to the UI.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveAccount {
+    pub enabled: bool,
+    pub url: String,
+    pub model: String,
+    pub key: String,
+    pub watch: bool,
+}
+
+impl Default for LiveAccount {
+    fn default() -> Self {
+        Self { enabled: false, url: crate::config::OPENAI_URL.into(), model: GPT_LIVE.into(), key: String::new(), watch: false }
+    }
+}
+
 /// Keys arrive only from the local settings form. Never derive Debug or return them to the page.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,6 +63,15 @@ fn custom(cfg: &Config) -> Option<Provider> {
 
 fn active(cfg: &Config) -> &'static str {
     if Api::named(&cfg.provider.name).is_none() { "custom" } else if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" }
+}
+
+fn live_state(cfg: &Config) -> Value {
+    let enabled = cfg.duplex();
+    let url = cfg.live.url.as_deref().unwrap_or(crate::config::OPENAI_URL);
+    let model = enabled.as_ref().map(|l| l.model.as_str()).or(cfg.live.model.as_deref()).unwrap_or(GPT_LIVE);
+    let key_env = cfg.live.key_env.as_deref().unwrap_or("SAYHAND_LIVE_API_KEY");
+    json!({"enabled": enabled.is_some(), "url": enabled.as_ref().map_or(url, |l| l.url.as_str()), "model": model,
+        "watch": cfg.live.watch, "key_present": cfg.key(enabled.as_ref().map_or(key_env, |l| l.key_env.as_str())).is_ok()})
 }
 
 /// The accounts, as the page of the window calls them.
@@ -138,6 +164,9 @@ fn fit_to(p: &mut Provider, has: Has) {
 
 /// Without a key for speech the plan still works, with whatever there is instead.
 pub fn fit(cfg: &mut Config) {
+    if cfg.duplex().is_some_and(|live| cfg.key(&live.key_env).is_ok()) {
+        return;
+    }
     let has = Has::of(cfg);
     fit_to(&mut cfg.provider, has);
 }
@@ -179,7 +208,7 @@ fn hear_with(who: Who) -> Lines {
 /// Whether the microphone is always open, for every provider there is: whoever changes the model goes on talking as before.
 fn talk(always: bool, cfg: &Config) -> Lines {
     if active(cfg) == "custom" {
-        return vec![(format!("provider.{}", cfg.provider.name), "live", text(if always { TRANSCRIBE } else { "" }))];
+        return vec![(format!("provider.{}", cfg.provider.name), "live", text(if !always { "" } else if !cfg.provider.live.is_empty() { &cfg.provider.live } else { cfg.live.model.as_deref().unwrap_or(TRANSCRIBE) }))];
     }
     let own = Some(cfg.provider.name.as_str()).filter(|n| Api::named(n).is_none());
     let one = |name: &str| {
@@ -187,7 +216,8 @@ fn talk(always: bool, cfg: &Config) -> Lines {
         let live = match p.api {
             _ if !always => "",
             // whatever the user has written there themselves
-            Api::OpenAi if !p.live.is_empty() => &p.live,
+            _ if !p.live.is_empty() => &p.live,
+            _ if cfg.live.model.is_some() => cfg.live.model.as_deref().unwrap(),
             Api::OpenAi => GPT_LIVE,
             Api::DeepSeek => DEEPSEEK,
         };
@@ -263,14 +293,16 @@ impl Accounts {
             cfg.transcriber().ok()
         });
         let custom_state = match &own {
-            Some(p) => json!({"name": p.name, "endpoint": p.endpoint.name(), "url": p.url, "model": p.model, "effort": p.effort, "speech_mode": if p.live == TRANSCRIBE { "open" } else if p.transcribe.is_empty() { "off" } else { "key" }, "key_present": custom_has_key, "key_header": p.key_header.as_deref().unwrap_or(""), "max_output_tokens": p.max_output_tokens,
+            Some(p) => json!({"name": p.name, "endpoint": p.endpoint.name(), "url": p.url, "model": p.model, "effort": p.effort, "speech_mode": if !p.live.is_empty() && ![TRANSCRIBE, DEEPSEEK].contains(&p.live.as_str()) { "live" } else if p.live == TRANSCRIBE { "open" } else if p.transcribe.is_empty() { "off" } else { "key" }, "key_present": custom_has_key, "key_header": p.key_header.as_deref().unwrap_or(""), "max_output_tokens": p.max_output_tokens,
                 "speech_model": speech.as_ref().map_or("", |t| t.model.as_str()), "speech_url": speech.as_ref().map_or("", |t| t.url.as_str()), "speech_key_present": speech.as_ref().is_some_and(|t| cfg.key(&t.key_env).is_ok())}),
             None => json!({"name": CUSTOM, "endpoint": "chat_completions", "url": "", "model": "", "effort": "", "speech_mode": "off", "key_present": false, "key_header": "", "max_output_tokens": 8192, "speech_model": "", "speech_url": "", "speech_key_present": false}),
         };
         let gives = |id: &str, name: &str, value: &str, options: [[&str; 2]; 2]| json!({"id": id, "name": name, "value": value, "options": options});
         // what comes of it with the accounts there are
         let mut now = cfg.provider.clone();
-        fit_to(&mut now, has);
+        if !cfg.duplex().is_some_and(|live| cfg.key(&live.key_env).is_ok()) {
+            fit_to(&mut now, has);
+        }
         let mic = &cfg.audio.microphone;
         // the settings may name only a part of it
         let mic = mics.iter().find(|m| !mic.is_empty() && m.to_lowercase().contains(&mic.to_lowercase())).unwrap_or(mic);
@@ -285,19 +317,20 @@ impl Accounts {
             "voice": voice(&openai, has).map_or("", Who::name),
             "acc": {"deepseek": has.deepseek, "plan": has.plan, "api": has.api, "custom": custom_has_key},
             "custom": custom_state,
+            "live": live_state(&cfg),
             "custom_profiles": cfg.custom_providers().iter().map(|p| &p.name).collect::<Vec<_>>(),
             "lang": cfg.lang().name(),
             "rows": rows,
             "talk": {
                 "mode": if now.live.is_empty() { "key" } else { "open" },
                 // a ChatGPT plan does not pay for something that listens all the time
-                "needs": if needs(&cfg.provider) == Who::Plan && !has.api { "api" } else { "" },
+                "needs": if needs(&cfg.provider) == Who::Plan && !has.api && !cfg.duplex().is_some_and(|live| cfg.key(&live.key_env).is_ok()) { "api" } else { "" },
                 "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk),
                 "mic": mic, "mics": mics,
                 "typing_only": cfg.typing_only(),
                 "transcription": cfg.hears_all(),
                 "cloud_live": cfg.duplex().is_some(),
-                "speech_configured": cfg.transcriber().ok().is_some_and(|t| !cfg.typing_only() && cfg.key(&t.key_env).is_ok()),
+                "speech_configured": cfg.live.model.is_some() && cfg.live.key_env.as_ref().is_some_and(|e| cfg.key(e).is_ok()) || cfg.duplex().is_some_and(|l| cfg.key(&l.key_env).is_ok()) || cfg.transcriber().ok().is_some_and(|t| !cfg.typing_only() && cfg.key(&t.key_env).is_ok()),
                 "local_speech": cfg.transcriber().ok().is_some_and(|t| reqwest::Url::parse(&t.url).ok().is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1")))),
             },
             "prefs": {"lines": memory::lines(&self.preferences()).collect::<Vec<_>>(), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
@@ -348,7 +381,8 @@ impl Accounts {
         }
         if id == "mode" && value == "open" && active(&self.config()) == "custom" {
             let cfg = self.config();
-            if cfg.typing_only() || cfg.transcriber().ok().is_none_or(|t| cfg.key(&t.key_env).is_err()) {
+            let live_ready = cfg.live.model.is_some() && cfg.live.key_env.as_ref().is_some_and(|e| cfg.key(e).is_ok()) || cfg.duplex().is_some_and(|l| cfg.key(&l.key_env).is_ok());
+            if !live_ready && (cfg.typing_only() || cfg.transcriber().ok().is_none_or(|t| cfg.key(&t.key_env).is_err())) {
                 return Err(anyhow!(t("请先在第三方 API 页面配置语音转写服务", "Configure speech transcription on the third-party API page first")));
             }
         }
@@ -372,6 +406,17 @@ impl Accounts {
         let cfg = self.config();
         let original = read_text(&self.0.settings())?;
         self.0.restore()?;
+        // Keep the independent voice destination together with custom providers that may still use it.
+        if cfg.live.url.is_some() {
+            let before: toml::Table = toml::from_str(&original)?;
+            let mut reset = read_text(&self.0.settings())?;
+            for key in ["url", "key_env", "model", "watch"] {
+                if let Some(value) = before.get("live").and_then(|v| v.get(key)) {
+                    reset = with_line(&reset, "live", key, &value.to_string()).map_err(anyhow::Error::msg)?;
+                }
+            }
+            write_text(&self.0.settings(), &reset)?;
+        }
         if !cfg.custom_providers().is_empty() {
             // Custom endpoints have no delivered defaults. Keep all profiles, even while an official account is selected.
             let mut reset: toml::Table = toml::from_str(&read_text(&self.0.settings())?)?;
@@ -440,6 +485,83 @@ impl Accounts {
     }
 
     /// Save locally and use this provider. This does not submit inference or claim the API was tested.
+    pub fn save_live(&self, form: LiveAccount) -> Result<(), String> {
+        let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
+        self.save_live_in(form, &safe)
+    }
+
+    fn save_live_in(&self, form: LiveAccount, safe: &Safe) -> Result<(), String> {
+        let (settings, key_env) = self.live_settings(&form, safe)?;
+        if form.enabled && !form.key.trim().is_empty() {
+            safe.put(&key_env, &form.key).map_err(|_| t("无法安全保存实时语音 Key", "Could not securely save the Live key").to_string())?;
+        }
+        write_text(&self.0.settings(), &settings).map_err(|_| t("无法写入设置文件", "Could not write settings").to_string())
+    }
+
+    fn live_settings(&self, form: &LiveAccount, safe: &Safe) -> Result<(String, String), String> {
+        let cfg = self.config();
+        let mut settings = read_text(&self.0.settings()).map_err(|_| t("无法读取设置文件", "Could not read settings").to_string())?;
+        let key_env = "SAYHAND_LIVE_API_KEY";
+        if !form.enabled {
+            if cfg.duplex().is_some() {
+                settings = with_line(&settings, &format!("provider.{}", cfg.provider.name), "live", &text(""))?;
+            }
+            Config::from_text(&settings)?;
+            return Ok((settings, key_env.into()));
+        }
+        let (url, model) = (form.url.trim(), form.model.trim());
+        endpoint::validate_url(url)?;
+        if model.is_empty() || [TRANSCRIBE, DEEPSEEK].iter().any(|m| model.eq_ignore_ascii_case(m)) {
+            return Err(t("请填写实时语音模型名称，例如 gpt-live-1.2", "Enter a Live model name, such as gpt-live-1.2").into());
+        }
+        let previous = cfg.duplex();
+        let previous_url = previous.as_ref().map(|l| l.url.as_str()).or(cfg.live.url.as_deref());
+        let previous_env = previous.as_ref().map(|l| l.key_env.as_str()).or(cfg.live.key_env.as_deref()).unwrap_or(key_env);
+        let saved_env = if form.key.trim().is_empty() {
+            if previous_url.is_none_or(|old| endpoint::at(old, "models") != endpoint::at(url, "models")) {
+                return Err(t("新增或更改实时语音地址时，请填写独立的 API Key", "Enter a Live API key when adding or changing its URL").into());
+            }
+            if safe.get(previous_env).is_none_or(|k| k.is_empty()) && cfg.key(previous_env).is_err() {
+                return Err(t("请填写实时语音 API Key", "Enter the Live API key").into());
+            }
+            previous_env
+        } else {
+            Key::from(key_env, &form.key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+            key_env
+        };
+        for (section, key, value) in [
+            (format!("provider.{}", cfg.provider.name), "live", text(model)),
+            ("live".into(), "model", text(model)),
+            ("live".into(), "url", text(url)),
+            ("live".into(), "key_env", text(saved_env)),
+            ("live".into(), "watch", form.watch.to_string()),
+        ] {
+            settings = with_line(&settings, &section, key, &value)?;
+        }
+        Config::from_text(&settings)?;
+        Ok((settings, saved_env.into()))
+    }
+
+    /// Listing models does not start a microphone session or prove Live protocol compatibility.
+    pub async fn test_live(&self, mut form: LiveAccount) -> Result<Value, String> {
+        form.enabled = true;
+        let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
+        let (settings, key_env) = self.live_settings(&form, &safe)?;
+        let cfg = Config::from_text(&settings)?.beside(&self.0.0);
+        let live = cfg.duplex().ok_or_else(|| "Live configuration missing".to_string())?;
+        let key = if form.key.trim().is_empty() { cfg.key(&key_env) } else { Key::from(&key_env, &form.key) }
+            .map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+        let response = client().map_err(|_| t(NO_LINE.0, NO_LINE.1).to_string())?
+            .get(endpoint::at(&live.url, "models")).header("authorization", key.bearer()).send().await
+            .map_err(|_| t(NO_LINE.0, NO_LINE.1).to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("{} (HTTP {})", t("实时语音模型列表不可用", "Live model list unavailable"), response.status().as_u16()));
+        }
+        let value: Value = response.json().await.map_err(|_| t("服务未返回模型列表", "No model list returned").to_string())?;
+        let models = model_names(&value).ok_or_else(|| t("未找到兼容的模型列表", "No compatible model list found").to_string())?;
+        Ok(json!({"ok": true, "model_listed": models.iter().any(|m| m == &live.model)}))
+    }
+
     pub fn save_custom(&self, form: CustomAccount) -> Result<(), String> {
         let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
         self.save_custom_in(form, &safe)
@@ -448,7 +570,7 @@ impl Accounts {
     fn save_custom_in(&self, form: CustomAccount, safe: &Safe) -> Result<(), String> {
         let (settings, key_env, speech_env) = self.custom_settings(&form, safe)?;
         if !form.key.trim().is_empty() { safe.put(&key_env, &form.key).map_err(|_| t("无法安全保存 API Key", "Could not securely save the API key").to_string())?; }
-        if form.speech_mode != "off" && !form.speech_key.trim().is_empty() { safe.put(&speech_env, &form.speech_key).map_err(|_| t("无法安全保存语音 Key", "Could not securely save the speech key").to_string())?; }
+        if matches!(form.speech_mode.as_str(), "key" | "open") && !form.speech_key.trim().is_empty() { safe.put(&speech_env, &form.speech_key).map_err(|_| t("无法安全保存语音 Key", "Could not securely save the speech key").to_string())?; }
         write_text(&self.0.settings(), &settings).map_err(|_| t("无法写入设置文件", "Could not write settings").to_string())
     }
 
@@ -465,6 +587,11 @@ impl Accounts {
         let endpoint = form.endpoint.or_else(|| Endpoint::from_url(url)).unwrap_or(Endpoint::ChatCompletions);
         let cfg = self.config();
         let old = cfg.named(name).ok();
+        if form.speech_mode == "live" && cfg.live.url.is_none()
+            && !old.as_ref().is_some_and(|p| !p.live.is_empty() && ![TRANSCRIBE, DEEPSEEK].contains(&p.live.as_str()))
+        {
+            return Err(t("请先在独立实时语音页面配置服务", "Configure the independent Live service first").into());
+        }
         if form.key.trim().is_empty() && !old.as_ref().is_some_and(|p| p.url.trim_end_matches('/') == url.trim_end_matches('/')) {
             return Err(t("新增或更改服务地址时，请重新填写 API Key", "Enter the API key when adding or changing the service URL").into());
         }
@@ -493,20 +620,20 @@ impl Accounts {
             (format!("provider.{name}"), "key_header", text(form.key_header.trim())),
             (format!("provider.{name}"), "websocket", "false".into()),
             (format!("provider.{name}"), "tier", text("")),
-            (format!("provider.{name}"), "live", text(if form.speech_mode == "open" { TRANSCRIBE } else { "" })),
-            (format!("provider.{name}"), "transcribe", text(if form.speech_mode == "off" { "" } else { OPENAI })),
+            (format!("provider.{name}"), "live", text(if form.speech_mode == "live" { old.as_ref().map(|p| p.live.as_str()).filter(|s| !s.is_empty() && ![TRANSCRIBE, DEEPSEEK].contains(s)).or(cfg.live.model.as_deref()).unwrap_or(GPT_LIVE) } else if form.speech_mode == "open" { TRANSCRIBE } else { "" })),
+            (format!("provider.{name}"), "transcribe", text(if form.speech_mode == "off" { "" } else if form.speech_mode == "live" { old.as_ref().map_or("", |p| p.transcribe.as_str()) } else { OPENAI })),
         ];
-        if !matches!(form.speech_mode.as_str(), "off" | "key" | "open") {
+        if !matches!(form.speech_mode.as_str(), "off" | "key" | "open" | "live") {
             return Err(t("未知的语音模式", "Unknown speech mode").into());
         }
-        if form.speech_mode != "off" && form.speech_model.trim().is_empty() {
+        if matches!(form.speech_mode.as_str(), "key" | "open") && form.speech_model.trim().is_empty() {
             return Err(t("请填写语音转写模型；只用文字可选择关闭语音", "Enter a transcription model, or turn speech off to use typing").into());
         }
         if !matches!(form.effort.trim(), "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
             return Err(t("未知的推理档位", "Unknown reasoning effort").into());
         }
         if let Some(n) = form.max_output_tokens { lines.push((format!("provider.{name}"), "max_output_tokens", n.to_string())); }
-        if form.speech_mode != "off" {
+        if matches!(form.speech_mode.as_str(), "key" | "open") {
             let speech_url = if form.speech_url.trim().is_empty() {
                 if !matches!(endpoint, Endpoint::Responses | Endpoint::ChatCompletions) {
                     return Err(t("此协议需要单独填写语音转写地址", "Enter a separate speech transcription URL for this protocol").into());
@@ -549,6 +676,9 @@ impl Accounts {
     }
 
     pub async fn test_custom(&self, mut form: CustomAccount, speech: bool) -> Result<Value, String> {
+        if speech && form.speech_mode == "live" {
+            return Err(t("请在独立实时语音页面检查 Live 服务", "Check the Live service on the independent live voice page").into());
+        }
         if !speech {
             form.speech_mode = "off".into();
         }
@@ -642,6 +772,82 @@ mod tests {
     }
     impl Drop for CustomFixture {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.accounts.0.0); }
+    }
+
+    #[test]
+    fn independent_live_keeps_execution_and_transcription_settings() {
+        let fixture = CustomFixture::new("live-independent");
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let before = fixture.accounts.config();
+        let to = before.provider.clone();
+        fixture.accounts.save_live_in(LiveAccount { enabled: true, url: "https://voice.example/v1/live/sessions".into(), key: "unit-test-voice".into(), ..Default::default() }, &fixture.safe).unwrap();
+        let cfg = fixture.accounts.config();
+        let live = cfg.duplex().unwrap();
+        assert_eq!((cfg.provider.url, cfg.provider.model, cfg.provider.key_env.clone(), cfg.provider.endpoint), (to.url, to.model, to.key_env.clone(), to.endpoint));
+        assert_eq!(cfg.provider.transcribe, "", "Live does not require an unused ASR configuration");
+        assert_eq!((live.url.as_str(), live.model.as_str(), live.watch), ("https://voice.example/v1/live/sessions", GPT_LIVE, false));
+        assert_ne!(live.key_env, cfg.provider.key_env);
+        assert_eq!(fixture.safe.get(&live.key_env).as_deref(), Some("unit-test-voice"));
+        assert_eq!(fixture.safe.get(&cfg.provider.key_env).as_deref(), Some("unit-test-primary"));
+        let settings = read_text(&fixture.accounts.0.settings()).unwrap();
+        assert!(!settings.contains("unit-test-voice"));
+        let mut edit = CustomFixture::form();
+        edit.key.clear(); edit.speech_mode = "live".into();
+        fixture.accounts.save_custom_in(edit, &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().duplex().unwrap().url, live.url);
+        fixture.accounts.reset().unwrap();
+        assert_eq!(fixture.accounts.config().duplex().unwrap().key_env, live.key_env, "reset must not redirect audio to the executor's gateway");
+    }
+
+    #[test]
+    fn independent_live_can_accompany_deepseek_and_keeps_keys_scoped_to_the_url() {
+        let fixture = CustomFixture::new("live-deepseek");
+        fixture.accounts.set("use", "deepseek").unwrap();
+        let make = || LiveAccount { enabled: true, url: "https://voice.example/v1".into(), key: "unit-test-voice".into(), ..Default::default() };
+        fixture.accounts.save_live_in(make(), &fixture.safe).unwrap();
+        let cfg = fixture.accounts.config();
+        assert_eq!(cfg.provider.api, Api::DeepSeek);
+        assert_eq!(cfg.duplex().unwrap().key_env, "SAYHAND_LIVE_API_KEY");
+        let mut edit = make(); edit.key.clear(); edit.model = "voice-next".into();
+        fixture.accounts.save_live_in(edit, &fixture.safe).unwrap();
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        let mut moved = make(); moved.key.clear(); moved.url = "https://other.example/v1".into();
+        assert!(fixture.accounts.save_live_in(moved, &fixture.safe).is_err());
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        assert_eq!(fixture.safe.get("SAYHAND_LIVE_API_KEY").as_deref(), Some("unit-test-voice"));
+        fixture.accounts.save_live_in(LiveAccount::default(), &fixture.safe).unwrap();
+        let cfg = fixture.accounts.config();
+        assert!(cfg.duplex().is_none());
+        assert_eq!(cfg.provider.api, Api::DeepSeek);
+        assert_eq!(cfg.live.model.as_deref(), Some("voice-next"));
+        let changes = talk(true, &cfg);
+        assert!(changes.iter().any(|(section, key, value)| section == "provider.deepseek" && *key == "live" && value == &text("voice-next")));
+    }
+
+    #[test]
+    fn independent_live_rejects_invalid_input_before_saving_secrets() {
+        let fixture = CustomFixture::new("live-invalid");
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        for model in ["", "transcribe", "deepseek"] {
+            let form = LiveAccount { enabled: true, model: model.into(), key: "unit-test-voice".into(), ..Default::default() };
+            assert!(fixture.accounts.save_live_in(form, &fixture.safe).is_err());
+        }
+        let form = LiveAccount { enabled: true, url: "https://example.test/v1?api_key=unit-test".into(), key: "unit-test-voice".into(), ..Default::default() };
+        assert!(fixture.accounts.save_live_in(form, &fixture.safe).is_err());
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        assert!(fixture.safe.get("SAYHAND_LIVE_API_KEY").is_none());
+    }
+
+    #[test]
+    fn saving_disabled_live_does_not_disable_the_existing_transcription_mode() {
+        let fixture = CustomFixture::new("live-off-asr");
+        let mut form = CustomFixture::form();
+        form.speech_mode = "open".into(); form.speech_model = "local-asr".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        fixture.accounts.save_live_in(LiveAccount::default(), &fixture.safe).unwrap();
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        assert!(fixture.accounts.config().handsfree());
     }
 
     #[test]

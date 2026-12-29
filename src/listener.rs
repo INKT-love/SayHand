@@ -366,6 +366,64 @@ mod tests {
     use super::*;
     use crate::config::Budget;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn independent_live_socket_streams_audio_and_decisions_without_an_executor_request() {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/live/sessions", tcp.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (socket, _) = tcp.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(socket, |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.uri().path(), "/v1/live/sessions");
+                assert_eq!(request.headers()["authorization"], "Bearer unit-test-live");
+                Ok(response)
+            }).await.unwrap();
+            let start = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let start: Value = serde_json::from_str(&start).unwrap();
+            assert_eq!(start["type"], "session.start");
+            assert_eq!(start["session"]["model"], "voice-fixture");
+            ws.send(Message::text(json!({"type":"session.started"}).to_string())).await.unwrap();
+            let input = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let input: Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(input["type"], "session.input_audio.append");
+            assert!(!input["audio"].as_str().unwrap().is_empty());
+            for event in [
+                json!({"type":"session.input_transcript.delta","delta":"打开 QQ","end_ms":400}),
+                json!({"type":"decision.event","event":{"decision":{"answers":[{"name":"addressed","probability":0.99},{"name":"actionable","probability":0.99}]}}}),
+            ] {
+                ws.send(Message::text(event.to_string())).await.unwrap();
+            }
+            let close = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&close).unwrap()["type"], "session.close");
+            ws.send(Message::text(json!({"type":"session.closed","usage":{"seconds":0}}).to_string())).await.unwrap();
+        });
+        let cfg = crate::config::Config::from_text(&format!("[model]\nprovider='deepseek'\n[provider.deepseek]\nlive='voice-fixture'\ntranscribe=''\n[live]\nurl='{url}'\nkey_env='TEST_UNUSED_VOICE_KEY'\n")).unwrap();
+        let dir = std::env::temp_dir().join(format!("sayhand-live-socket-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener {
+            http: reqwest::Client::new(), key: Key::fake("unit-test-live"), model: cfg.duplex().unwrap(),
+            ledger: Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Default::default()).unwrap(),
+            log: Log::open(&dir, false).unwrap(), screen: None, prompts: Arc::default(), line_url: url,
+        };
+        let ((audio, sound), (_notes, notes), (stop, stopped), (send, mut events)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel(), oneshot::channel(), mpsc::unbounded_channel());
+        audio.send(vec![2000; CHUNK]).unwrap();
+        let running = tokio::spawn(listener.run(sound, notes, stopped, move |event| { let _ = send.send(event); }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut heard, mut decided) = (false, false);
+            while !heard || !decided {
+                match events.recv().await.expect("listener still connected") {
+                    ListenEv::Heard { text, .. } => { assert_eq!(text, "打开 QQ"); heard = true; }
+                    ListenEv::Decision { addressed, actionable, .. } => { assert_eq!((addressed, actionable), (0.99, 0.99)); decided = true; }
+                    ListenEv::Down { .. } => panic!("listener disconnected before its decision"),
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+        peer.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn what_had_to_wait_is_made_up_for_in_the_pauses() {
         let (talk, still) = (vec![5000i16; CHUNK], vec![40i16; CHUNK]);

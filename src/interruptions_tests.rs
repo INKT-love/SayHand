@@ -4,6 +4,20 @@ use crate::config::{Api, TRANSCRIBE};
 use crate::transcriber::{Transcriber, tests as service};
 
 #[tokio::test]
+async fn saved_progress_can_be_resumed_after_switching_from_transcription_to_live() {
+    let mut r = handsfree("barge-change-voice");
+    r.hear("整理文件", 1.0, 1.0);
+    command(&mut r, "打开QQ");
+    assert_eq!(r.a.suspended_tasks(), 1);
+    r.a.cfg.provider.live = crate::config::GPT_LIVE.into();
+    r.a.on(Ev::ResumeTask);
+    r.a.on_tick();
+    new_frame(&mut r);
+    assert_eq!(r.a.task.heard, "整理文件");
+    assert!(!r.a.speech_held());
+}
+
+#[tokio::test]
 async fn the_resume_button_fences_late_transcripts_and_returns_to_the_saved_task() {
     let mut r = handsfree("barge-button");
     r.hear("整理文件", 1.0, 1.0);
