@@ -194,6 +194,10 @@ enum Pieces {
     Line(Answer),
 }
 
+#[cfg(test)]
+#[path = "sse_verification_tests.rs"]
+mod sse_verification_tests;
+
 impl Pieces {
     /// None: that was all.
     async fn next(&mut self) -> Result<Option<Value>> {

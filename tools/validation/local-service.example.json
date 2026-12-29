@@ -1,0 +1,6 @@
+{
+  "port": 18769,
+  "model": "sensevoice-int8-zh-en",
+  "key_env": "SAYHAND_VALIDATION_SPEECH_KEY",
+  "owner_executable": "C:/validation/no-sayhand-owner.exe"
+}

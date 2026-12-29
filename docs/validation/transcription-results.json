@@ -1,0 +1,162 @@
+{
+  "upstream_commit": "7e628357a21cf06a6713ba03131ba428dfce9b7b",
+  "platform": "Windows x64",
+  "python": "3.11.9",
+  "service": "loopback OpenAI-compatible SenseVoice adapter",
+  "model_name": "sensevoice-int8-zh-en",
+  "model_sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+  "adapter_sha256": "95986dc2497de4e914c8864507eea9befa6853df43b0eb5c936151d62f096a3c",
+  "recorded_microphone": false,
+  "desktop_actions": false,
+  "cloud_audio_requests": 0,
+  "gateway_model_listing_http_status": 200,
+  "gateway_listed_asr_model": false,
+  "gateway_asr_price_confirmed": false,
+  "cloud_transcription_status": "not attempted: no identified transcription model or confirmed price",
+  "results": [
+    {
+      "case": "qq.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "打开QQ。",
+      "http_status": 200,
+      "elapsed_ms": 190,
+      "audio_seconds": 2.04,
+      "expected": "打开QQ"
+    },
+    {
+      "case": "qq-chinese.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "打开QQ。",
+      "http_status": 200,
+      "elapsed_ms": 165,
+      "audio_seconds": 1.92,
+      "expected": "打开QQ"
+    },
+    {
+      "case": "notepad.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "打开记事本。",
+      "http_status": 200,
+      "elapsed_ms": 205,
+      "audio_seconds": 2.08,
+      "expected": "打开记事本"
+    },
+    {
+      "case": "browser.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "打开浏览器。",
+      "http_status": 200,
+      "elapsed_ms": 194,
+      "audio_seconds": 2.08,
+      "expected": "打开浏览器"
+    },
+    {
+      "case": "cancel.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "不要打开QQ。",
+      "http_status": 200,
+      "elapsed_ms": 231,
+      "audio_seconds": 2.48,
+      "expected": "不要打开QQ"
+    },
+    {
+      "case": "sample.wav",
+      "mode": "base",
+      "passed": true,
+      "text": "语音识别测试成功。",
+      "http_status": 200,
+      "elapsed_ms": 232,
+      "audio_seconds": 2.84,
+      "expected": "语音识别测试成功"
+    },
+    {
+      "case": "silence",
+      "mode": "base",
+      "passed": true,
+      "text": "",
+      "http_status": 200,
+      "elapsed_ms": 7,
+      "audio_seconds": 1.08,
+      "expected": ""
+    },
+    {
+      "case": "slash",
+      "mode": "slash",
+      "passed": true,
+      "text": "打开记事本。",
+      "http_status": 200,
+      "elapsed_ms": 192,
+      "audio_seconds": 2.08,
+      "expected": "打开记事本"
+    },
+    {
+      "case": "language_hint",
+      "mode": "language_hint",
+      "passed": true,
+      "text": "打开记事本。",
+      "http_status": 200,
+      "elapsed_ms": 190,
+      "audio_seconds": 2.08,
+      "expected": "打开记事本"
+    },
+    {
+      "case": "full_endpoint",
+      "mode": "full_endpoint",
+      "passed": true,
+      "text": null,
+      "http_status": 404,
+      "elapsed_ms": 7,
+      "audio_seconds": 2.08,
+      "expected": "打开记事本"
+    },
+    {
+      "case": "bad_key",
+      "mode": "bad_key",
+      "passed": true,
+      "text": null,
+      "http_status": 401,
+      "elapsed_ms": 6,
+      "audio_seconds": 2.08,
+      "expected": "打开记事本"
+    }
+  ],
+  "fixtures": [
+    {
+      "name": "qq.wav",
+      "sha256": "df68b27e07cf053c177750656eb7d796f7a34c1e27193b51148781d3e0540a75"
+    },
+    {
+      "name": "qq-chinese.wav",
+      "sha256": "ebb0f56a3f661db59e8c132f8f63c83c94712c83006911fedfc985325a64dd8a"
+    },
+    {
+      "name": "notepad.wav",
+      "sha256": "9f41b2914b659eb40e3edae39b8d2eea7f6ba00c924caee0d610ff4f45ffc3b4"
+    },
+    {
+      "name": "browser.wav",
+      "sha256": "22e501b7659f5da77463e26945e7aea92c4b0fb62ef370a21210e529538db930"
+    },
+    {
+      "name": "cancel.wav",
+      "sha256": "151eabac487d9e1ce11cf346e30d58599fb35852fdfe537aa2acce4361934f74"
+    },
+    {
+      "name": "sample.wav",
+      "sha256": "0e2e3af5fdd221f11126529ec26dd6b10ad1ec3e81c50c513d00cef9360fd9fc"
+    },
+    {
+      "name": "silence.wav",
+      "sha256": "e5ea01a23fcb85fd8e608c5c672ea5c22dfab6b0e581d782242f478e4b1c5900"
+    }
+  ],
+  "manual_harness_recheck_passed": true,
+  "raw_asr_accuracy_benchmark": false,
+  "adapter_postprocessing": "SenseVoice control-token stripping, NFKC, Q Q joining and constrained QQ homophone normalization; preserves negation",
+  "request_hint_semantics_verified": false
+}

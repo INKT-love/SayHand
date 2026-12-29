@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// DeepSeek takes at most 120 seconds at a time. What is longer goes in pieces of at most this many samples.
 const PIECE: usize = 110 * RATE as usize;
+
+#[cfg(test)]
+#[path = "transcription_verification_tests.rs"]
+mod transcription_verification_tests;
 /// A piece ends at the quietest place within so much of its end.
 const SEARCH: usize = 20 * RATE as usize;
 /// As quiet for this long: a pause between two words.

@@ -1,0 +1,18 @@
+# Validation only: the execution provider is unused and uses a loopback address.
+[model]
+provider = "openai"
+
+[provider.openai]
+url = "http://127.0.0.1:9"
+key_env = "SAYHAND_UNUSED_EXECUTION_KEY"
+live = ""
+transcribe = "openai"
+
+[transcribe.openai]
+url = "http://127.0.0.1:18769/v1"
+model = "sensevoice-int8-zh-en"
+key_env = "SAYHAND_VALIDATION_SPEECH_KEY"
+streaming_model = ""
+languages = []
+keywords = []
+usd_per_hour = 0

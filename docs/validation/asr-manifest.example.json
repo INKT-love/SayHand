@@ -1,0 +1,75 @@
+{
+  "upstream_commit": "7e628357a21cf06a6713ba03131ba428dfce9b7b",
+  "config": "C:/validation/local-asr.toml",
+  "output_directory": "C:/validation/results",
+  "cases": [
+    {
+      "name": "qq.wav",
+      "file": "C:/validation/fixtures/qq.wav",
+      "expected": "打开QQ",
+      "mode": "base"
+    },
+    {
+      "name": "qq-chinese.wav",
+      "file": "C:/validation/fixtures/qq-chinese.wav",
+      "expected": "打开QQ",
+      "mode": "base"
+    },
+    {
+      "name": "notepad.wav",
+      "file": "C:/validation/fixtures/notepad.wav",
+      "expected": "打开记事本",
+      "mode": "base"
+    },
+    {
+      "name": "browser.wav",
+      "file": "C:/validation/fixtures/browser.wav",
+      "expected": "打开浏览器",
+      "mode": "base"
+    },
+    {
+      "name": "cancel.wav",
+      "file": "C:/validation/fixtures/cancel.wav",
+      "expected": "不要打开QQ",
+      "mode": "base"
+    },
+    {
+      "name": "sample.wav",
+      "file": "C:/validation/fixtures/sample.wav",
+      "expected": "语音识别测试成功",
+      "mode": "base"
+    },
+    {
+      "name": "silence.wav",
+      "file": "C:/validation/fixtures/silence.wav",
+      "expected": "",
+      "mode": "base"
+    },
+    {
+      "name": "slash",
+      "file": "C:/validation/fixtures/notepad.wav",
+      "expected": "打开记事本",
+      "mode": "slash"
+    },
+    {
+      "name": "language_hint",
+      "file": "C:/validation/fixtures/notepad.wav",
+      "expected": "打开记事本",
+      "mode": "language_hint"
+    },
+    {
+      "name": "full_endpoint",
+      "file": "C:/validation/fixtures/notepad.wav",
+      "expected": "打开记事本",
+      "mode": "full_endpoint",
+      "expected_http_error": 404
+    },
+    {
+      "name": "bad_key",
+      "file": "C:/validation/fixtures/notepad.wav",
+      "expected": "打开记事本",
+      "mode": "bad_key",
+      "expected_http_error": 401
+    }
+  ]
+}
