@@ -40,7 +40,7 @@ If something is broken: "Restore defaults" in the settings window. The files as 
 | Letters are lost or mixed up when it types | raise `[keyboard] letter_ms` |
 | It often clicks beside things | Turn on "Precise clicking" in the settings window; each click takes about 1 s longer |
 | It only misses small icons | `[provider.deepseek] second_look_times = 3`, which costs a little more |
-| Stay ready longer after a task | raise `[session] stand_by_s` |
+| Stay ready longer after a task with "Just talk" on | raise `[session] stand_by_s` |
 | It cannot connect without a proxy | `[app] proxy` |
 
 Wishes such as "talk less", "ask me more often" or which browser to use do not belong here. They go under Custom instructions in the settings window, or the user simply tells SayHand.
@@ -155,7 +155,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 - `in_a_row_ms` (`[110, 170, 320]`): the same, from the second step of an answer on.
 - `slow_ms` (`[380, 800, 1300]`): the same with `slow`.
 - `size` (20): size of the pointer, 12 to 64.
-- `rest_s` (4.0): after so many idle seconds the pointer returns to the ball. While a task is going on, and while it stands by after it (`[session] stand_by_s`), it waits where it is. 0 to 3600.
+- `rest_s` (4.0): the pointer stays where it is during a task. It returns to the ball this many seconds after the task ends, 0 to 3600. With "Just talk" on, it uses `[session] stand_by_s` instead.
 - `still_ms` (50): the user's mouse has to be still for so long before it is borrowed.
 - `patience_ms` (2000): give up on a click if the mouse is not free for so long.
 - `stroke_ms` (60): the least time for each short piece of a line when it draws, 20 to 120.
@@ -175,7 +175,7 @@ When it starts to act. "Just talk" means: only with `[hear] always = true`.
 
 - `ask_first` (true): ask the user before sending, deleting or paying.
 - `go_on_s` (0.8): after the user clicked, scrolled or typed, look again once they have been still for so many seconds; the model decides whether it goes on or waits. Moving the mouse does not count. Longer each time it happens. 0: wait for their words. At most 3600.
-- `stand_by_s` (60): stay ready for so many seconds after a task is done, 0 to 3600. What is said then goes to the model at once, without judging first whether it was meant for it, and the pointer stays where it is. If it is long, talk that was not meant for it is taken for a request more easily. 0: over at once.
+- `stand_by_s` (60): with "Just talk" on, stay ready for so many seconds after a task is done, 0 to 3600. What is said then goes to the model at once, without judging first whether it was meant for it, and the pointer stays where it is. If it is long, talk that was not meant for it is taken for a request more easily. 0: over at once.
 - `task_clear_s` (45): a task without a name is over after so many idle seconds.
 - `wait_screen_s` (600): while waiting for the screen to change, look again after so many seconds at the latest.
 - `away_s` (1800): disconnect after so many seconds without speech or input. 0: never.
