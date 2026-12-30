@@ -260,7 +260,7 @@ async fn an_incomplete_asr_insertion_times_out_without_cancelling_the_task() {
     assert!(!r.a.speech.switching());
     assert!(!r.a.poll_interjection(now + Duration::from_secs(4)));
     assert!(!r.a.speech.switching());
-    assert_eq!(r.a.task.heard, heard);
+    assert_eq!(r.a.task.heard, heard + "先帮我打开","an expired prefix stays in the current context, without becoming a command");
     assert!(r.a.flights.contains_key(&id));
     assert_eq!(r.a.generation.load(Ordering::Relaxed), generation);
     assert!(r.a.speech.saved.is_empty() && r.presses().is_empty());
@@ -774,6 +774,157 @@ async fn a_temporary_task_never_automatically_resubmits_a_saved_unconfirmed_rewr
     assert!(r.a.transcript_issue().is_some() && r.a.flights.is_empty());
     r.a.try_again();
     assert!(r.a.flights.is_empty());
+}
+
+#[tokio::test]
+async fn both_builds_keep_spoken_fillers_and_ordinary_sentences_in_the_running_task() {
+    let mut r = with_asr(active("flow-running-every-word"));
+    let id = r.flight();
+    r.reply(id,click(180,240));
+    let _ = r.presses();
+    let task = r.a.task.id;
+    let generation = r.a.generation.load(Ordering::Relaxed);
+    let now = Instant::now();
+    let words = ["嗯","呃","唔","嗯嗯","额","接下来按日期排序"];
+    for text in words { r.a.on_words(text,now,now,false); }
+    assert_eq!(r.a.task.id,task);
+    assert!(r.a.task.heard.ends_with(&words.concat()));
+    assert!(r.log().contains(&words.concat()),"the execution model's task prompt keeps every word");
+    assert_eq!(r.a.generation.load(Ordering::Relaxed),generation);
+    assert!(r.a.acting.is_some() && r.a.speech.saved.is_empty());
+    assert!(r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn both_builds_keep_denials_and_corrections_while_invalidating_the_old_plan() {
+    for (n,words) in ["不对，应该向右一点","不要改标题","先别动，查看说明"].iter().enumerate() {
+        let mut r = with_asr(active(&format!("flow-running-correction-{n}")));
+        let id = r.flight();
+        r.reply(id,click(180,240));
+        let _ = r.presses();
+        let task = r.a.task.id;
+        let generation = r.a.generation.load(Ordering::Relaxed);
+        let now = Instant::now();
+        r.a.on_words(words,now,now,false);
+        assert_eq!(r.a.task.id,task);
+        assert!(r.a.task.heard.ends_with(words) && r.log().contains(words));
+        assert!(r.a.generation.load(Ordering::Relaxed) > generation);
+        assert!(r.a.speech.saved.is_empty());
+        r.reply(id,click(800,800));
+        assert!(r.presses().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_acknowledgement_stays_in_context_without_answering_a_confirmation() {
+    let mut r = with_asr(active("flow-running-acknowledgement"));
+    let id = r.flight();
+    r.reply(id,Action::AskConfirm { what:"提交已准备的内容".into() });
+    let now = Instant::now();
+    for words in ["嗯","呃","唔"] { r.a.on_words(words,now,now,false); }
+    assert!(r.a.task.heard.ends_with("嗯呃唔"));
+    assert!(r.a.confirm.is_some() && !r.log().contains(CONFIRMED));
+    assert!(r.a.speech.saved.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn an_asr_prefix_expiring_between_segments_keeps_the_words_it_already_held() {
+    if !cfg!(feature="smart-interruptions") { return; }
+    let mut r = with_asr(active("flow-asr-expired-segment"));
+    let id = r.flight();
+    let task = r.a.task.id;
+    let generation = r.a.generation.load(Ordering::Relaxed);
+    let now = Instant::now();
+    r.a.on_words("先",now,now,true);
+    r.a.on_words("生说得对",now+Duration::from_secs(2),now+Duration::from_secs(2),false);
+    assert_eq!(r.a.task.id,task);
+    assert!(r.a.task.heard.contains("先") && r.a.task.heard.ends_with("生说得对"));
+    assert_eq!(r.a.task.heard.matches('先').count(),1);
+    assert!(r.a.flights.contains_key(&id));
+    assert_eq!(r.a.generation.load(Ordering::Relaxed),generation);
+    assert!(!r.a.speech.switching() && r.a.speech.saved.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn a_native_incomplete_prefix_is_context_after_timeout_even_with_an_early_positive_verdict() {
+    for ready in [false,true] {
+        let mut r = active(&format!("flow-live-incomplete-context-{ready}"));
+        let mut stream = crate::listener::transcript::Stream::default();
+        let id = r.flight();
+        let generation = r.a.generation.load(Ordering::Relaxed);
+        r.a.task.last_heard -= Duration::from_secs(5);
+        wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.delta","event_id":"unfinished-prefix","delta":"先帮我打开","end_ms":100}));
+        if ready { live_decided(&mut r,"unfinished-prefix",1.,1.); }
+        r.a.poll_interjection(Instant::now()+Duration::from_secs(4));
+        assert!(r.a.task.heard.ends_with("先帮我打开"));
+        assert_eq!(r.a.task.heard.matches("先帮我打开").count(),1);
+        assert!(r.a.flights.contains_key(&id));
+        assert_eq!(r.a.generation.load(Ordering::Relaxed),generation);
+        assert!(!r.a.speech.switching() && r.a.speech.saved.is_empty() && r.presses().is_empty());
+        let heard = r.a.task.heard.clone();
+        wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.completed","event_id":"prefix-final","text":"先帮我打开","end_ms":100}));
+        live_decided(&mut r,"prefix-final",1.,1.);
+        assert_eq!(r.a.task.heard,heard,"a late final snapshot cannot replay retained context");
+        assert!(r.a.speech.saved.is_empty() && r.presses().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn native_fillers_and_ordinary_additions_stay_in_context_without_stopping_work() {
+    let mut r = active("flow-live-every-word");
+    let mut stream = crate::listener::transcript::Stream::default();
+    let id = r.flight();
+    r.reply(id,click(180,240));
+    let _ = r.presses();
+    let generation = r.a.generation.load(Ordering::Relaxed);
+    for (n,words) in ["嗯","呃","唔","接下来按日期排序"].iter().enumerate() {
+        wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.delta","event_id":format!("ordinary-{n}"),"delta":words,"end_ms":100+n*100}));
+    }
+    assert!(r.a.task.heard.ends_with("嗯呃唔接下来按日期排序"));
+    assert!(r.log().contains("嗯呃唔接下来按日期排序"));
+    assert_eq!(r.a.generation.load(Ordering::Relaxed),generation);
+    assert!(r.a.acting.is_some() && r.a.speech.saved.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_prefix_cannot_start_a_finished_task_or_survive_an_explicit_stop() {
+    if !cfg!(feature="smart-interruptions") { return; }
+    let mut r = with_asr(active("flow-prefix-finished-or-stopped"));
+    let id = r.flight();
+    r.answers(id,vec![Action::Done]);
+    let heard = r.a.task.heard.clone();
+    let now = Instant::now();
+    r.a.on_words("先帮我打开",now,now,false);
+    r.a.poll_interjection(now+Duration::from_secs(4));
+    assert_eq!(r.a.task.heard,heard);
+    assert!(r.a.task.finished.is_some() && r.a.flights.is_empty());
+    r.hear("检查新文档",1.,1.);
+    r.a.on_words("先帮我",now,now,false);
+    r.a.on_guard(GuardEv::Stop);
+    r.a.poll_interjection(now+Duration::from_secs(8));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty());
+    assert!(r.a.speech.saved.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_live_turn_keeps_an_unfinished_prefix_but_never_replays_rejected_control_words() {
+    if !cfg!(feature="smart-interruptions") { return; }
+    let mut r = active("flow-live-prefix-next-turn");
+    let mut stream = crate::listener::transcript::Stream::default();
+    let generation = r.a.generation.load(Ordering::Relaxed);
+    r.a.task.last_heard -= Duration::from_secs(5);
+    wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.delta","event_id":"first-prefix","utterance_id":"one","delta":"先","end_ms":100}));
+    wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.delta","event_id":"next-sentence","utterance_id":"two","delta":"生说得对","end_ms":200}));
+    assert!(r.a.task.heard.ends_with("先生说得对"));
+    assert_eq!(r.a.generation.load(Ordering::Relaxed),generation);
+    r.a.task.last_heard -= Duration::from_secs(5);
+    wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.delta","event_id":"rejected-prefix","utterance_id":"three","delta":"先帮我","end_ms":300}));
+    live_decided(&mut r,"rejected-prefix",0.,0.);
+    let heard = r.a.task.heard.clone();
+    r.a.poll_interjection(Instant::now()+Duration::from_secs(4));
+    wire_text(&mut r,&mut stream,json!({"type":"session.input_transcript.completed","event_id":"rejected-final","utterance_id":"three","text":"先帮我","end_ms":300}));
+    assert_eq!(r.a.task.heard,heard);
+    assert!(!r.a.speech.switching() && r.a.speech.saved.is_empty() && r.presses().is_empty());
 }
 
 #[tokio::test]

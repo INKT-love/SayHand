@@ -58,6 +58,7 @@ always = false                     # false: the microphone is open only while yo
 # url = "https://example.com/v1"
 # key_env = "SAYHAND_KEY_EXAMPLE"
 # model = "name"                   # the one that does the work
+# coordinates = "auto"             # auto | pixels | thousandths; applies to the whole screen and enlarged controls
 # speech_model = "name"            # the one that writes down what you say
 # [provider.custom]                # with [model] provider = "custom"
 # service = "example"              # which of them does the work

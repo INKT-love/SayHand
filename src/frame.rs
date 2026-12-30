@@ -173,6 +173,42 @@ impl Frame {
         if n == 0 { 0.0 } else { d as f64 / n as f64 }
     }
 
+    /// A tint can leave the whole button highly correlated while a check mark
+    /// appears inside it. Look for an edge appearing/disappearing on two
+    /// adjacent scan lines. One noisy pixel or a change of polarity alone is
+    /// not enough. Both frames are in the same desktop coordinates.
+    fn detail_changed(&self, before: &Self, at: (i32, i32), mask: Option<&Mask>) -> bool {
+        let (cx, cy) = (at.0 - self.x, at.1 - self.y);
+        let span = |c: i32, n: u32| (c - 12).max(0) as usize..(c + 12).min(n as i32 - 1).max(0) as usize;
+        let stride = self.w as usize * 4;
+        let edge = |f: &Self, i: usize, step: usize| {
+            (0..3).map(|k| f.bgra[i + k].abs_diff(f.bgra[i + step + k])).max().unwrap()
+        };
+        let change = |i: usize, step: usize| {
+            let (a, b) = (edge(before, i, step), edge(self, i, step));
+            match (a, b) {
+                (0..=16, 48..) => 1,
+                (48.., 0..=16) => -1,
+                _ => 0,
+            }
+        };
+        for y in span(cy, self.h) {
+            for x in span(cx, self.w) {
+                if mask.is_some_and(|m| m.hides(x, y) || m.hides(x + 1, y) || m.hides(x, y + 1) || m.hides(x + 1, y + 1)) {
+                    continue;
+                }
+                let i = y * stride + x * 4;
+                for (along, across) in [(4, stride), (stride, 4)] {
+                    let a = change(i, along);
+                    if a != 0 && a == change(i + across, along) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// What has become of `r` since `o`, if both show the same place.
     fn recolored(&self, o: &Frame, r: Rect, mask: Option<&Mask>) -> Option<Recolored> {
         if !self.same_place(o) {
@@ -445,7 +481,7 @@ pub struct Recolored {
 }
 
 impl Recolored {
-    /// As a button does when the pointer is over it, or when it has been chosen. Only for the log so far: nothing is pressed because of it.
+    /// As a button does when the pointer is over it, or when it has been chosen. Check local edges separately before treating this as a harmless tint.
     pub fn only_color(&self) -> bool {
         let (a, b) = self.contrast;
         self.alike.is_some_and(|k| k.abs() >= 0.9) && b >= a * 0.4 && a >= b * 0.4
@@ -594,6 +630,9 @@ impl FrameStore {
         let broad = self.drift(before, after, area);
         if !before.same_place(after) || broad == Drift::Always { return broad; }
         let mask = self.ours.lock().unwrap().mask(before, after);
+        if after.detail_changed(before, at, mask.as_ref()) {
+            return Drift::Changed;
+        }
         let center = |half| after.recolored(before, Rect::around(at.0, at.1, half, half), mask.as_ref());
         let centers = [center(12), center(24)];
         if broad == Drift::Changed {
@@ -1059,6 +1098,31 @@ pub mod tests {
         paint(&mut beside, Rect::around(at.0, at.1, 4, 4), 20);
         paint(&mut beside, Rect::around(at.0 + 40, at.1, 4, 4), 0);
         assert_eq!(st.target_drift(&before, &beside, at, area), Drift::Same, "a small adjacent badge is outside both center patches");
+    }
+
+    #[test]
+    fn a_check_mark_cannot_hide_in_a_hover_tint() {
+        let st = FrameStore::default();
+        let at = (-180, 98);
+        let area = Rect::around(at.0, at.1, 60, 40);
+        let button = |shade, ink, size| {
+            let mut f = flat(320, 240, shade);
+            paint(&mut f, Rect::around(160, 120, 10, 10), ink);
+            paint(&mut f, Rect::around(160, 120, size, size), shade);
+            Frame { x: -340, y: -22, ..f }
+        };
+        let before = button(230, 30, 0);
+        for (shade, ink) in [(230, 30), (170, 20), (40, 240)] {
+            let mut hover = button(shade, ink, 0);
+            assert_eq!(st.target_drift(&before, &hover, at, area), Drift::Same);
+            paint(&mut hover, Rect { x0: 160, x1: 161, y0: 120, y1: 121 }, shade);
+            assert_eq!(st.target_drift(&before, &hover, at, area), Drift::Same, "one noisy pixel");
+            for half in [1, 2, 3, 4] {
+                let checked = button(shade, ink, half);
+                assert_eq!(st.target_drift(&before, &checked, at, area), Drift::Changed);
+                assert_eq!(st.target_drift(&checked, &before, at, area), Drift::Changed);
+            }
+        }
     }
 
     #[test]

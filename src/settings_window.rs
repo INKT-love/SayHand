@@ -787,12 +787,22 @@ async fn tried(app: &App, side: Side, id: &str, url: &str, key: &str, model: &st
         Err(e) => return tested(false, &format!("{e:#}"), ""),
     };
     // kept as soon as it is known: whoever uses this address and this model later need not find out again
+    let mut measured = None;
     let done = match side {
-        Side::Work => probe::probe_with(&http, url, model, auth.as_ref(), &options.wire(), |_| {}).await.map(|f| (f.text(), probe::keep(&f, url, model))),
+        Side::Work => probe::probe_with(&http, url, model, auth.as_ref(), &options.wire(), |_| {}).await.map(|f| {
+            measured = Some(coordinate_info(&f));
+            (f.text(), probe::keep(&f, url, model))
+        }),
         Side::Hear => hearing::probe_configured(&http, url, model, &options.speech_protocol, auth.as_ref()).await.map(|h| (h.text(), hearing::keep(&h, url, model))),
     };
     match done {
-        Ok((text, Ok(()))) => tested(true, &text, ""),
+        Ok((text, Ok(()))) => {
+            let mut result = tested(true, &text, "");
+            if let Some(measured) = measured {
+                result["measured"] = measured;
+            }
+            result
+        }
         Ok((_, Err(e))) => tested(false, &format!("{e:#}"), ""),
         Err(why) => tested(false, &why.text(), why.field()),
     }
@@ -841,6 +851,11 @@ fn services(app: &App) -> Value {
     more(app, app.accounts().state(&[])["services"].take())
 }
 
+/// Only the coordinate result, not the cached endpoint or request settings.
+fn coordinate_info(found: &probe::Found) -> Value {
+    json!({"format": found.manner.format, "units": found.places, "reliable": found.aims})
+}
+
 /// What the page shows of the services besides what is in the settings.
 fn more(app: &App, mut services: Value) -> Value {
     for x in services.as_array_mut().into_iter().flatten() {
@@ -848,6 +863,11 @@ fn more(app: &App, mut services: Value) -> Value {
         let full = json!({"work": full("work"), "hear": full("hear")});
         x["after"] = app.accounts().after(x["id"].as_str().unwrap_or_default());
         x["full"] = full;
+        if let (Some(url), Some(model)) = (x["url"].as_str(), x["work"].as_str().filter(|m| !m.is_empty()))
+            && let Some(found) = probe::kept(url, model)
+        {
+            x["measured"] = coordinate_info(&found);
+        }
     }
     services
 }

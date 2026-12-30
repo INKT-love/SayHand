@@ -418,6 +418,34 @@ async fn while_a_task_is_going_on_all_of_it_goes_to_the_model() {
 }
 
 #[tokio::test]
+async fn running_task_fillers_are_kept_for_the_execution_model_without_an_idle_router() {
+    let mut r = open("open-task-fillers-context");
+    r.said("点一下这个按钮。",900,false);
+    r.verdict(0.99,true);
+    let id = r.flight();
+    r.reply(id,CLICK);
+    r.done(true);
+    let _ = r.presses();
+    r.a.drop_flights(|_| true);
+    (r.a.look,r.a.dirty) = (None,false);
+    assert!(r.a.open());
+    let task = r.a.task.id;
+    r.a.task.last_heard -= Duration::from_secs(3);
+    for words in ["嗯","呃","唔","标题保持原样。"] { r.said(words,900,false); }
+    assert_eq!(r.a.task.id,task);
+    assert!(r.log().contains("嗯呃唔标题保持原样。"),"{}",r.log());
+    assert!(r.asked_now().iter().any(|(_,ahead)| !ahead));
+    // An in-flight question may only know the prefix. Once it yields,
+    // the next one must have the suffix, without an idle routing verdict.
+    if r.a.flights[&r.flight()].known.heard < r.a.task.heard.len() {
+        r.answers(r.flight(), vec![Action::Wait { on: WaitFor::User }]);
+        r.a.on_tick();
+    }
+    assert_eq!(r.a.flights[&r.flight()].known.heard, r.a.task.heard.len());
+    assert!(r.a.speech.saved.is_empty() && r.presses().is_empty());
+}
+
+#[tokio::test]
 async fn stop_stops_even_if_more_is_being_said() {
     let mut r = open("open-stop");
     r.said("点一下这个按钮。", 900, false);

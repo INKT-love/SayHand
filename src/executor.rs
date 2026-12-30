@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 
 /// Half size of the area around a click target that must still look like the picture the model saw.
 const REGION: (i32, i32) = (60, 40);
-/// The vision worker normally stops earlier; also bound a missing or disconnected worker here.
-const CONFIRM_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// Let a verifier deliver its result after its own absolute deadline, without an earlier, independent timeout here.
+const CONFIRM_DELIVERY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const TEST_CONFIRM_WAIT: Duration = Duration::from_millis(500);
 
 /// How long a button stays down, and how long the pointer stays afterwards: some programs ask where the pointer is
 /// only when they handle the click, context menus above all.
@@ -131,8 +133,14 @@ pub enum Seen {
     Unclear,
 }
 
+pub struct Confirmation {
+    pub answer: Receiver<Seen>,
+    /// Shared with the verifier; includes preparation and time waiting for its worker to run.
+    pub deadline: Instant,
+}
+
 /// Asks for one: the screen as it is now, the point on the desktop, and what is to be there.
-pub type Closer = Box<dyn Fn(Arc<Frame>, Point, String) -> Receiver<Seen> + Send>;
+pub type Closer = Box<dyn Fn(Arc<Frame>, Point, String) -> Confirmation + Send>;
 
 /// What the agent has in store after the step being done, from the same answer of the model. It may turn up while that step still waits
 /// for the screen.
@@ -780,9 +788,9 @@ impl Executor {
             self.wait_for_mouse(gen_)?;
             self.check(basis, None)?;
             let (Some(frame), Some(closer), t0) = (self.store.latest(), &self.closer, Instant::now()) else { return Err(Kind::Stale(NOT_CLEAR)) };
-            let answer = closer(frame.clone(), at, what.clone());
+            let Confirmation { answer, deadline } = closer(frame.clone(), at, what.clone());
             let seen = loop {
-                if t0.elapsed() >= CONFIRM_WAIT { break Some(Seen::Unclear); }
+                if Instant::now() >= deadline + CONFIRM_DELIVERY { break Some(Seen::Unclear); }
                 // what the user's own hand does meanwhile may change the place, so this answer does not count
                 if self.lease.in_use(t0.elapsed()) {
                     break None;
@@ -1262,7 +1270,7 @@ mod tests {
                     let _ = tx.send(s);
                 })),
             }
-            rx
+            Confirmation { answer:rx,deadline:Instant::now()+TEST_CONFIRM_WAIT }
         })
     }
 
@@ -1452,10 +1460,24 @@ mod tests {
 
     #[test]
     fn a_timed_out_precise_answer_cannot_press_later() {
-        let (r, _) = precise(vec![Reply::Late(CONFIRM_WAIT.as_millis() as u64 + 100, Seen::At((400, 300)))]);
+        let (r, _) = precise(vec![Reply::Late((TEST_CONFIRM_WAIT+CONFIRM_DELIVERY).as_millis() as u64 + 100, Seen::At((400, 300)))]);
         assert_eq!(r.looks_for("保存", Action::Click { x: 400, y: 300 }, false).kind, Kind::Stale(NOT_CLEAR));
         nap(150);
         assert!(r.events().is_empty(), "a late verification cannot bring a skipped step back");
+    }
+
+    #[test]
+    fn stopping_during_a_long_verification_still_releases_the_executor_immediately() {
+        let (r,looks)=precise(vec![Reply::Late(2000,Seen::At((400,300)))]);
+        let (generation,seen)=(r.gen_.clone(),looks.clone());
+        std::thread::spawn(move || {
+            while seen.lock().unwrap().0.is_empty() { nap(1); }
+            generation.fetch_add(1,Ordering::Relaxed);
+        });
+        let began=Instant::now();
+        assert!(matches!(r.looks_for("保存图标",Action::Click { x:400,y:300 },false).kind,Kind::Aborted { .. }));
+        assert!(began.elapsed()<Duration::from_secs(1),"stop must not wait for the gateway's response");
+        assert!(r.events().is_empty());
     }
 
     #[test]
@@ -1925,6 +1947,22 @@ mod tests {
         r.go(Action::Click { x: 400, y: 300 });
         assert_eq!(r.events(), ["Left down", "Left up"], "these go to a body that ignores them");
         assert_eq!(r.lease.home(), None, "the user's movement is never held back");
+    }
+
+    #[test]
+    fn a_tiny_state_change_inside_a_highlighted_button_blocks_the_actual_press() {
+        let mut r = rig(Speed::Fast);
+        let button = |bg, ink| {
+            let mut f = flat(800, 600, bg);
+            crate::frame::tests::paint(&mut f, Rect::around(400, 300, 10, 10), ink);
+            f
+        };
+        r.basis.frame = Arc::new(button(230, 30));
+        let mut now = button(170, 20);
+        crate::frame::tests::paint(&mut now, Rect::around(400, 300, 2, 2), 170);
+        r.store.push(now);
+        assert_eq!(r.go(Action::Click { x: 400, y: 300 }), Kind::Stale(TARGET_CHANGED));
+        assert!(r.events().is_empty());
     }
 
     #[test]

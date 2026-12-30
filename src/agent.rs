@@ -1858,6 +1858,15 @@ impl Agent {
 
     /// Words of somebody who may still be speaking, and may not mean us. With Live they come while they are being said.
     fn take_down(&mut self, text: &str, began: Instant, ended: Instant, end_ms: u64) {
+        self.record_words(text,began,ended,end_ms,true);
+    }
+
+    /// A held, unfinished control prefix is context for the current task, never a new authorization.
+    fn take_down_context(&mut self, text: &str, began: Instant, ended: Instant, end_ms: u64) {
+        self.record_words(text,began,ended,end_ms,false);
+    }
+
+    fn record_words(&mut self, text: &str, began: Instant, ended: Instant, end_ms: u64, ask: bool) {
         let (now, by_task) = (Instant::now(), self.by_task());
         let t = &mut self.task;
         if began.saturating_duration_since(t.last_heard) > open_mic::LINE_GAP {
@@ -1898,12 +1907,12 @@ impl Agent {
             if !by_task {
                 self.unname();
             }
-            if self.acting.is_none() {
+            if ask && self.acting.is_none() {
                 self.ask("correction");
             }
         }
         // the previous piece was meant for us, so this one most likely is too: no need to wait for the verdict
-        if self.task.addressed >= self.cfg.live.gate && self.task.finished.is_none() && !(self.open_mic() && self.open()) {
+        if ask && self.task.addressed >= self.cfg.live.gate && self.task.finished.is_none() && !(self.open_mic() && self.open()) {
             self.ask_quick(false);
         }
     }

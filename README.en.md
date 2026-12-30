@@ -99,7 +99,7 @@ The settings window has only what is needed most; everything else is in `setting
 | Test says "This model can’t see pictures" or "doesn’t call tools" | Choose a model that accepts images and supports tool calls |
 | "isn’t responding", "is busy" | The provider may be throttling requests. Normal custom mode waits for slow responses. If the result is unknown, check your provider’s records before retrying |
 | "No sound from the microphone" | Choose another microphone in the settings and check the microphone permission of Windows. `.\sayhand mic` measures the level of each one |
-| Clicks often miss | With DeepSeek or a custom API, turn on "Precise clicking" under "Action model": the spot is enlarged and checked before every click, usually about 1 second more each time, 3.5 at most |
+| Clicks often miss | With DeepSeek or a custom API, turn on "Precise clicking" under "Action model": the target is enlarged and checked before each click. For consistent offsets, check whether the model uses pixels or a 0–1000 grid |
 | Letters are missing or wrong | Raise `[keyboard] letter_ms`; the default is 15 |
 | A window does not react to clicks | It may run as administrator. SayHand can operate it only when it runs as administrator, too |
 

@@ -51,9 +51,18 @@ async fn own(r: &mut Rig, places: Places, script: Vec<Reply>, aside: Reply) -> H
 
 /// The same; the second of them says whether large pictures arrive there as they are.
 async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, aside: Reply) -> Heard {
+    own_delayed_verification(r,places,script,aside,Duration::ZERO,100).await
+}
+
+/// Delay only the enlarged-target response, after the complete HTTP request reached the local stand-in.
+async fn own_delayed_verification(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, aside: Reply, delay:Duration, pace:u64) -> Heard {
     let script = Mutex::new(VecDeque::from(script));
     let (url, asked) = service(move |a| match a.body["tools"].is_array() {
-        true => script.lock().unwrap().pop_front().unwrap_or_else(|| (500, "text/plain", "it was not to be asked so often".into())),
+        true => {
+            // The stand-in has four Tokio workers; blocking one models a slow upstream without touching a real service.
+            if a.body["tools"].as_array().is_some_and(|tools|tools.len()<=3) { std::thread::sleep(delay); }
+            script.lock().unwrap().pop_front().unwrap_or_else(|| (500, "text/plain", "it was not to be asked so often".into()))
+        },
         false => aside.clone(),
     })
     .await;
@@ -61,7 +70,7 @@ async fn own_sized(r: &mut Rig, places: (Places, bool), script: Vec<Reply>, asid
     std::fs::write(&file, format!("[model]\nprovider = \"custom\"\nquick = false\n[provider.custom]\nurl = \"{url}/v1\"\nmodel = \"m\"\n")).unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     assert_eq!((cfg.provider.api, cfg.provider.small_height), (Api::Custom, 0));
-    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, 100);
+    let found = Service::new(&format!("{url}/v1/chat/completions"), Manner::new(Format::Chat), places, false, pace);
     let (provider, auth, http) = (cfg.provider.clone(), Auth::Key(Key::fake("test")), crate::vision::client().unwrap());
     let line = Line::telling_all(provider.clone(), auth.clone(), r.a.log.clone(), http.clone()).at_service(Some(Arc::new(found)));
     let case = Case { small: false, parts: true, twice: false, whole: true, ..r.a.vision.case };
@@ -87,6 +96,56 @@ fn newest(q: &Value) -> String {
 
 fn roles(q: &Value) -> Vec<&str> {
     q["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_chat_grid_applies_to_both_the_screen_and_the_enlarged_target() {
+    let cfg = Config::from_text(r#"
+[model]
+provider = "custom"
+[provider.custom]
+service = "demo"
+[service.demo]
+url = "https://gateway.example/v1"
+model = "m"
+format = "chat"
+coordinates = "thousandths"
+"#).unwrap();
+    let service = crate::work_service(&cfg.provider, None).unwrap();
+    let mut r = held("own-grid-corrected", None);
+    let steps = vec![clicks(&[(500, 500)]), on("保存图标", true, 500, 500), point(600), done()];
+    let asked = own_sized(&mut r, (service.places, service.large), steps, says("")).await;
+    // Stay below the threshold for a separate text-only planning request.
+    r.type_in("点中间，再保存");
+    let did = r.until("both verified clicks", |r| r.a.task.finished.is_some()).await;
+    assert_eq!(did, ["click(960, 540)", "click(1008, 540)"]);
+    assert_eq!(questions(&asked).len(), 4, "calibration does not add a probe");
+}
+
+#[test]
+fn manual_coordinates_can_override_detection_without_reusing_transport_settings() {
+    let model = |fields: &str| Config::from_text(&format!(
+        "[model]\nprovider='custom'\n[provider.custom]\nurl='https://gateway.example/v1'\nmodel='m'\n{fields}"
+    )).unwrap().provider;
+    let cached = crate::probe::Found {
+        address: "https://gateway.example/v1/chat/completions".into(), manner: Manner::new(Format::Chat),
+        places: Places::Thousandths, aims: true, large: true, thinks: true, line: false, ms: 500, options: Default::default(),
+    };
+    let resolve = |s| crate::work_service(&model(s), Some(&cached)).unwrap();
+    let measured = resolve("format='chat'\nmax_output_tokens=8192");
+    assert_eq!(measured.places, Places::Thousandths);
+    assert!(!measured.thinks && !measured.large);
+    assert_eq!(resolve("format='auto'").places, Places::Thousandths);
+    let manual = resolve("coordinates='pixels'");
+    assert_eq!((manual.places, manual.large), (Places::Pixels, false));
+    assert_eq!(resolve("format='messages'\ncoordinates='auto'").places, Places::Pixels);
+    for format in ["chat", "messages", "responses", "generate_content"] {
+        for units in ["pixels", "thousandths"] {
+            let cfg = model(&format!("format='{format}'\ncoordinates='{units}'"));
+            assert_eq!(crate::work_service(&cfg, None).unwrap().places, cfg.coordinates.unwrap());
+        }
+    }
+    assert!(Config::from_text("[service.g]\ncoordinates='guess'\n").is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -424,6 +483,68 @@ async fn a_small_target_is_looked_at_once_more_before_it_is_pressed() {
     own(&mut r, Places::Thousandths, all, says("")).await;
     r.type_in("存一下");
     assert!(r.until("the end", |r| r.a.task.finished.is_some()).await.is_empty());
+}
+
+/// Drive the normal agent and, optionally, the simulated desktop executor. The verification deadline is the production one in both builds.
+async fn finish_delayed_verification(r:&mut Rig, real_hand:bool) -> Vec<String> {
+    let mut pressed=vec![];
+    tokio::time::timeout(Duration::from_secs(35),async {
+        while r.a.task.finished.is_none() || !r.a.flights.is_empty() || r.a.acting.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            while let Ok(event)=r._ev.try_recv() {
+                if matches!(event,Ev::Model(..)|Ev::Weighed(_)|Ev::Executed(_)) { r.a.on(event); }
+            }
+            if !real_hand {
+                for action in r.presses() {
+                    r.hands_done(true);
+                    pressed.push(action);
+                }
+            }
+            r.a.on_tick();
+        }
+    }).await.unwrap_or_else(|_|panic!("delayed verification did not finish\n{}",r.written()));
+    pressed
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn a_narrow_target_waits_for_a_four_second_gateway_response_without_another_request() {
+    let mut r=held("own-slow-narrow",None);
+    let asked=own_delayed_verification(&mut r,(Places::Thousandths,false),vec![on("保存图标",true,500,500),point(600),done()],says(""),Duration::from_secs(4),0).await;
+    let began=Instant::now();
+    r.type_in("点一下保存图标");
+    assert_eq!(finish_delayed_verification(&mut r,false).await,["click(1008, 540)"]);
+    assert!(began.elapsed()>=Duration::from_secs(4),"nothing may be pressed at the old 3.5 second fallback");
+    let q=questions(&asked);
+    assert_eq!(q.len(),3,"one main request, one verification, one completion; no timeout retry");
+    assert_eq!(q.iter().filter(|q|q["tools"].as_array().unwrap().len()<=3).count(),1);
+    let answered=super::overtaken_tests::lines(&r,"answered");
+    let verification=answered.iter().find_map(|entry|entry["usage"]["second_looks"].as_array()).unwrap();
+    assert_eq!(verification.len(),1);
+    assert_eq!(verification[0]["result"],"verified");
+    assert_eq!(verification[0]["timed_out"],false);
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn precise_clicking_waits_for_the_same_four_second_gateway_deadline_in_the_executor() {
+    let mut r=held("own-slow-precise",None);
+    let asked=own_delayed_verification(&mut r,(Places::Thousandths,false),vec![on("保存图标",false,500,500),point(500),done()],says(""),Duration::from_secs(4),8000).await;
+    r.a.cfg.provider.precise=true;
+    let old=r.a.vision.clone();
+    r.a.vision=Arc::new(Vision { provider:r.a.cfg.provider.clone(),case:Case { twice:true,precise:true,..old.case },..(*old).clone() });
+    let closer=r.a.vision.closer(r.a.view.clone(),r.a.ledger.clone(),r.a.log.clone());
+    with_a_hand(&mut r,Some(closer));
+    let began=Instant::now();
+    r.type_in("点一下保存图标");
+    finish_delayed_verification(&mut r,true).await;
+    assert!(began.elapsed()>=Duration::from_secs(4));
+    let verifications=super::overtaken_tests::lines(&r,"looked_before_pressing");
+    assert_eq!(verifications.len(),1,"the executor must not time out first and request another verification");
+    assert_eq!(verifications[0]["result"],"verified");
+    assert_eq!(verifications[0]["timed_out"],false);
+    let steps=super::overtaken_tests::lines(&r,"step");
+    assert_eq!(steps.len(),1);
+    assert_eq!(steps[0]["pressed"],json!([960,540]));
+    assert_eq!(questions(&asked).len(),3,"precise clicking does not also trigger the ordinary small-target verifier");
 }
 
 /// Repeating a guess is not a new observation.

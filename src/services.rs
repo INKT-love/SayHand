@@ -19,6 +19,8 @@ pub struct Service {
     pub speech_model: String,
     /// None keeps automatic format discovery; selecting a format never probes a service.
     pub format: Option<crate::wire::Format>,
+    /// Coordinate units are a property of the visual model, independent of the HTTP protocol.
+    pub coordinates: Option<crate::wire::Places>,
     pub key_header: Option<String>,
     pub max_output_tokens: Option<u32>,
     pub effort: String,

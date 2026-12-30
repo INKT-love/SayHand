@@ -57,7 +57,7 @@ test("saving a manual service sends options without a capability sample", () => 
   ui.click("try");
   const saved = ui.messages.findLast((m) => m.do === "use");
   assert.equal(saved.model, "gpt-6.1-sol");
-  assert.deepEqual(saved.options, { format: "chat", key_header: "api-key", max_output_tokens: 4096, effort: "low", speech_protocol: "form", backup: false });
+  assert.deepEqual(saved.options, { format: "chat", coordinates: null, key_header: "api-key", max_output_tokens: 4096, effort: "low", speech_protocol: "form", backup: false });
   assert.equal(ui.messages.some((m) => m.do === "test"), false);
   ui.close();
 });
@@ -333,5 +333,47 @@ test("an explicit local runtime remains visibly available when saved cloud speec
   assert.match(ui.find("hear").textContent, /本地听写/);
   assert.equal(ui.find("mic").classList.contains("dim"), false);
   assert.equal(ui.messages.some((m) => ["set", "pick", "use", "test"].includes(m.do)), false);
+  ui.close();
+});
+
+test("manual click units preview and save independently of the API format and speech", () => {
+  const ui = mount(); edit(ui);
+  assert.match(ui.find("coordinate-note").textContent, /未校准.*800, 450/);
+  ui.input("c-coordinates", "thousandths", "change");
+  assert.match(ui.find("coordinate-note").textContent, /500, 500/);
+  ui.input("c-format", "chat", "change");
+  ui.click("try");
+  const msg = ui.messages.findLast((m) => m.do === "use");
+  assert.equal(msg.options.coordinates, "thousandths");
+  assert.equal(msg.options.format, "chat");
+  assert.equal(ui.messages.some((m) => m.do === "test"), false);
+  ui.close();
+  const s = fixture();
+  s.services[0].coordinates = "pixels";
+  s.services[0].format = "generate_content";
+  s.lang = "en";
+  const next = mount(s); edit(next);
+  assert.equal(next.find("c-coordinates").value, "pixels");
+  assert.match(next.find("coordinate-note").textContent, /Center.*800, 450/);
+  next.input("c-coordinates", "auto", "change");
+  assert.match(next.find("coordinate-note").textContent, /Uncalibrated.*500, 500/);
+  next.close();
+});
+test("only a matching model and protocol show a measured click grid", () => {
+  const s = fixture();
+  s.services[0].measured = { format: "responses", reliable: true, units: "thousandths" };
+  const ui = mount(s); edit(ui);
+  assert.match(ui.find("coordinate-note").textContent, /检测结果.*500, 500/);
+  ui.input("c-format", "messages", "change");
+  assert.match(ui.find("coordinate-note").textContent, /未校准.*800, 450/);
+  ui.input("c-model", "new-visual-model");
+  ui.input("c-format", "responses", "change");
+  assert.match(ui.find("coordinate-note").textContent, /未校准/);
+  ui.click("probe-consent"); ui.click("detect-service");
+  const test = ui.messages.findLast((m) => m.do === "test");
+  ui.send("tested", { request_id: test.request_id, ok: true, text: "OK", measured: s.services[0].measured });
+  assert.match(ui.find("coordinate-note").textContent, /检测结果.*500, 500/);
+  ui.input("c-url", "https://different.example/v1");
+  assert.match(ui.find("coordinate-note").textContent, /未校准/);
   ui.close();
 });

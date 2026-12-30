@@ -166,6 +166,7 @@ impl Agent {
             bound
         } else {
             if self.speech.live.is_some() {
+                if let Some(candidate) = self.speech.live.take() { self.keep_incomplete_live_prefix(&candidate); }
                 self.discard_live_candidate();
             }
             TranscriptBinding {
@@ -424,7 +425,13 @@ impl Agent {
             return false;
         }
         let now = Instant::now();
-        let tail = self.speech.live.take().filter(|l| l.task == self.task.id && now.saturating_duration_since(l.last) < open_mic::LINE_GAP);
+        let tail = self.speech.live.take().and_then(|l| {
+            if l.task == self.task.id && now.saturating_duration_since(l.last) < open_mic::LINE_GAP { Some(l) }
+            else {
+                self.keep_incomplete_live_prefix(&l);
+                None
+            }
+        });
         if tail.is_none()
             && (!self.needs_final_interjection(text)
                 || self.task.finished.is_none() && now.saturating_duration_since(self.task.last_heard) < open_mic::LINE_GAP)
@@ -483,8 +490,9 @@ impl Agent {
             return;
         }
         let elapsed = now.saturating_duration_since(c.last);
-        if !c.actionable {
+        if !c.actionable || incomplete_intervention(command(&c.words)) {
             if elapsed >= Duration::from_secs(3) {
+                if let Some(c) = self.speech.live.take() { self.keep_incomplete_live_prefix(&c); }
                 self.discard_live_candidate();
             }
             return;
@@ -529,6 +537,35 @@ impl Agent {
             } else if self.task.engaged && self.acting.is_none() && self.session.is_some() && self.paused.is_none() && self.confirm.is_none() {
                 self.ask("interjection ignored");
             }
+        }
+    }
+
+    fn keep_incomplete_live_prefix(&mut self, candidate: &LiveCandidate) {
+        if candidate.task != self.task.id || self.speech.switching.is_some()
+            || !incomplete_intervention(command(&candidate.words)) || !self.can_keep_prefix()
+        { return; }
+        let before = self.task.heard.len();
+        self.take_down_context(&candidate.words,candidate.last,candidate.last,0);
+        self.monitor.heard(&candidate.words,Instant::now());
+        ui::transcript(&candidate.words);
+        if let Some(bound) = &mut self.speech.transcript
+            && bound.task == self.task.id && bound.target == TranscriptTarget::Candidate
+        {
+            bound.target = TranscriptTarget::Task;
+            bound.start = before;
+            bound.written = self.task.heard.get(before..).unwrap_or("").into();
+            self.live_decisions.consume_version(bound.version);
+        }
+    }
+
+    fn can_keep_prefix(&self) -> bool {
+        self.task.engaged && self.task.finished.is_none() && self.confirm.is_none()
+            && self.session.is_some() && !self.transcription_has_failed()
+    }
+
+    fn keep_asr_prefix(&mut self, candidate: AsrCandidate) {
+        if candidate.task == self.task.id && self.can_keep_prefix() {
+            self.on_context_words(&crate::transcriber::join(&candidate.words),candidate.began,candidate.ended);
         }
     }
 }
@@ -670,10 +707,11 @@ impl Agent {
             && (self.speech.asr.is_some() || self.needs_final_interjection(words))
         {
             let now = Instant::now();
-            let prior = self.speech.asr.take().filter(|c| {
-                c.task == self.task.id
+            let prior = self.speech.asr.take().and_then(|c| {
+                if c.task == self.task.id
                     && began.saturating_duration_since(c.ended) <= open_mic::LINE_GAP
                     && now.saturating_duration_since(c.last) < Duration::from_secs(3)
+                { Some(c) } else { self.keep_asr_prefix(c); None }
             });
             let mut candidate = prior.unwrap_or(AsrCandidate { words: vec![], task: self.task.id, began, ended, last: now });
             candidate.words.push(text.into());
@@ -681,6 +719,7 @@ impl Agent {
             candidate.last = now;
             let words = crate::transcriber::join(&candidate.words);
             if words.len() > 4096 {
+                self.keep_asr_prefix(candidate);
                 return true;
             }
             let control = command(&words);
@@ -700,10 +739,6 @@ impl Agent {
         }
         let words = command(combined.as_ref().map_or(text, |c| c.0.as_str()));
         let began = combined.as_ref().map_or(began, |c| c.1);
-        if self.task.engaged && self.confirm.is_none() && matches!(words, "嗯" | "呃" | "额" | "嗯嗯") {
-            self.log.ev("voice_ignored_locally", json!({"chars":words.chars().count()}));
-            return true;
-        }
         if !more && !self.speech.saved.is_empty() && RESUME.contains(&words) {
             self.resume_saved_task();
             return true;
@@ -811,7 +846,7 @@ impl Agent {
             return true;
         }
         if self.speech.asr.as_ref().is_some_and(|c| c.task != self.task.id || now.saturating_duration_since(c.last) >= Duration::from_secs(3)) {
-            self.speech.asr = None;
+            if let Some(candidate) = self.speech.asr.take() { self.keep_asr_prefix(candidate); }
         }
         self.settle_candidate(now);
         if self.speech.switching.is_none() && !self.speech.saved.is_empty() && self.speech.auto.is_some_and(|when| now >= when)

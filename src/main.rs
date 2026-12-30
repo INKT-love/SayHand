@@ -242,15 +242,34 @@ fn own_service(cfg: &config::Config) -> Result<Option<Arc<wire::Service>>> {
     if b.api != config::Api::Custom {
         return Ok(None);
     }
+    let found = probe::kept(&b.url, &b.model);
+    Ok(Some(Arc::new(work_service(b, found.as_ref())?)))
+}
+
+/// The cache is already scoped to the same URL and model. A different transport
+/// setting must not reuse headers or an endpoint from the previous probe, but
+/// selecting the same protocol manually need not discard its measured units.
+fn work_service(b: &config::Provider, found: Option<&probe::Found>) -> Result<wire::Service> {
     let options = wire::Options { format: b.format, max_output_tokens: b.max_output_tokens, key_header: b.key_header.clone() };
-    let service = if let Some(found) = probe::kept(&b.url, &b.model).filter(|f| f.matches(&options)) {
-        found.service_with(&options)
-    } else if options.format.is_some() {
-        wire::Service::manual(&b.url, &b.model, &options).map_err(anyhow::Error::msg)?
+    let mut service = if let Some(hit) = found.filter(|f| f.matches(&options)) {
+        hit.service_with(&options)
+    } else if let Some(format) = options.format {
+        let mut manual = wire::Service::manual(&b.url, &b.model, &options).map_err(anyhow::Error::msg)?;
+        if let Some(hit) = found.filter(|f| f.aims && f.manner.format == format) {
+            manual.places = hit.places;
+        }
+        manual
     } else {
         bail!("{}{}", trouble::OWN, ui::t("请在设置中选择接口格式，或手动检测此服务。", "Select an API format or run a capability check in Settings."));
     };
-    Ok(Some(Arc::new(service)))
+    if let Some(units) = b.coordinates {
+        if units != service.places {
+            // The old large-image measurement used a different coordinate space.
+            service.large = false;
+        }
+        service.places = units;
+    }
+    Ok(service)
 }
 
 /// Loading a profile never submits a billed audio sample.
@@ -670,11 +689,11 @@ async fn command(mut args: Args) -> Result<()> {
         if let Some(id) = args.value("--local-speech-service")? { cfg.use_local_speech(&id)?; }
         args.done()?;
         // Offline only: validate the actual adapter, never load an account or open an audio device.
-        if cfg.provider.api == config::Api::Custom { let _ = own_service(&cfg)?; }
+        let coordinates = own_service(&cfg)?.map(|s| s.places);
         let speech = cfg.transcriber().map_err(anyhow::Error::msg)?;
         if let Some(to) = speech.as_ref().filter(|to| to.api == config::Api::Custom) { let _ = own_ears(to)?; }
         println!("{}", serde_json::json!({"profile_valid":true, "variant": if cfg!(feature="smart-interruptions") { "B" } else { "A" },
-            "provider": cfg.provider.api.name(), "protocol":cfg.provider.format, "low":cfg.provider.effort=="low",
+            "provider": cfg.provider.api.name(), "protocol":cfg.provider.format, "coordinates":coordinates, "low":cfg.provider.effort=="low",
             "speech":speech.map(|s| s.api.name()),"always":cfg.always(),"local_backup":cfg.local_speech.is_some()}));
         return Ok(());
     }

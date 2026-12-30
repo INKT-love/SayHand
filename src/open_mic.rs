@@ -249,6 +249,14 @@ impl Agent {
 
     /// The unchanged v0.3 path, also used when a buffered B-only control prefix proves to be ordinary speech.
     pub(super) fn on_regular_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool) {
+        self.record_open_words(text,began,ended,more,false);
+    }
+
+    pub(super) fn on_context_words(&mut self, text: &str, began: Instant, ended: Instant) {
+        self.record_open_words(text,began,ended,false,true);
+    }
+
+    fn record_open_words(&mut self, text: &str, began: Instant, ended: Instant, more: bool, context: bool) {
         ui::transcript(text);
         let gap = began.saturating_duration_since(self.task.last_heard) > LINE_GAP;
         let letters = |c: Option<char>| c.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
@@ -260,7 +268,9 @@ impl Agent {
         self.log_line(text, began, ended);
         let since_audio = self.log.since_audio().unwrap_or_default().saturating_sub(ended.elapsed());
         self.monitor.heard(&format!("{}{text}", between.trim_matches('\n')), Instant::now());
-        self.take_down(&format!("{between}{text}"), began, ended, since_audio.as_millis() as u64);
+        if context { self.take_down_context(&format!("{between}{text}"),began,ended,since_audio.as_millis() as u64); }
+        else { self.take_down(&format!("{between}{text}"), began, ended, since_audio.as_millis() as u64); }
+        if context { return; }
         self.task.open = more;
         // it is in the hands of whoever is at work, who sees it at the next look: the pause is long enough by the time the words are here
         if self.open() && self.confirm.is_none() && self.paused.is_none() {

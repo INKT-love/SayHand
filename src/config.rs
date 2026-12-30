@@ -201,8 +201,10 @@ const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 lines!(ProviderLines {
     api: String,
     #[serde(alias = "endpoint")]
-    #[serde(deserialize_with = "optional_format")]
+    #[serde(deserialize_with = "optional_override")]
     format: crate::wire::Format,
+    #[serde(deserialize_with = "optional_override")]
+    coordinates: crate::wire::Places,
     key_header: String,
     max_output_tokens: u32,
     /// Only in files of an earlier version. It means nothing any more.
@@ -237,12 +239,14 @@ lines!(ProviderLines {
 
 lines!(ServiceLines {
     name: String, url: String, key_env: String, model: String, speech_model: String,
-    #[serde(alias = "endpoint", deserialize_with = "optional_format")]
+    #[serde(alias = "endpoint", deserialize_with = "optional_override")]
     format: crate::wire::Format,
+    #[serde(deserialize_with = "optional_override")]
+    coordinates: crate::wire::Places,
     key_header: String, max_output_tokens: u32, effort: String, speech_protocol: String, backup: bool
 });
 
-fn optional_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::wire::Format>, D::Error> {
+fn optional_override<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     let value = Option::<String>::deserialize(d)?;
     match value.as_deref().map(str::trim) {
         None | Some("" | "auto") => Ok(None),
@@ -263,6 +267,7 @@ pub struct Provider {
     pub name: String,
     pub api: Api,
     pub format: Option<crate::wire::Format>,
+    pub coordinates: Option<crate::wire::Places>,
     pub key_header: Option<String>,
     pub max_output_tokens: Option<u32>,
     pub auth: AuthMode,
@@ -320,16 +325,16 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
+                name: s(OPENAI), api, format: None, coordinates: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), pace: Pace::Normal, small_height: 600, halves: false, show_press: false, second_look: false, second_look_times: 1, precise: false, red_cross: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, format: None, coordinates: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), pace: Pace::Fast, small_height: 0, halves: false, show_press: true, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
             // where it is and what it is called has to be entered
             Api::Custom => Self {
-                name: s(CUSTOM), api, format: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
+                name: s(CUSTOM), api, format: None, coordinates: None, key_header: None, max_output_tokens: None, auth: AuthMode::ApiKey, model: String::new(), effort: s("none"), think: s("medium"), tier: String::new(), pace: Pace::Normal, small_height: 0, halves: false, show_press: false, second_look: true, second_look_times: 1, precise: false, red_cross: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 24_000,
                 url: String::new(), key_env: s("SAYHAND_CUSTOM_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(), fast: Arc::default(),
             },
         }
@@ -509,7 +514,7 @@ impl Config {
                 Service {
                     id: id.clone(), name: Some(s(&l.name)).filter(|n| !n.is_empty()).unwrap_or(id.clone()),
                     url: s(&l.url), key_env, model: s(&l.model), speech_model: s(&l.speech_model),
-                    format: l.format, key_header: l.key_header.clone().filter(|h| !h.trim().is_empty()),
+                    format: l.format, coordinates: l.coordinates, key_header: l.key_header.clone().filter(|h| !h.trim().is_empty()),
                     max_output_tokens: l.max_output_tokens.filter(|v| *v > 0), effort: s(&l.effort),
                     speech_protocol: Some(s(&l.speech_protocol)).filter(|v| !v.is_empty()).unwrap_or("auto".into()),
                     backup: l.backup.unwrap_or(false),
@@ -531,7 +536,7 @@ impl Config {
         let mut found = vec![];
         for (_, l) in self.providers.iter_mut().filter(|(n, l)| n.trim().eq_ignore_ascii_case(CUSTOM) && l.api.as_deref().is_none_or(|a| a == CUSTOM) && !is(&l.service) && is(&l.url)) {
             l.service = Some(CUSTOM.into());
-            found.push((CUSTOM, ServiceLines { url: l.url.clone(), model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_CUSTOM_KEY".into())), format: l.format, key_header: l.key_header.clone(), max_output_tokens: l.max_output_tokens, effort: l.effort.clone(), ..ServiceLines::default() }));
+            found.push((CUSTOM, ServiceLines { url: l.url.clone(), model: l.model.clone(), key_env: l.key_env.clone().or(Some("SAYHAND_CUSTOM_KEY".into())), format: l.format, coordinates: l.coordinates, key_header: l.key_header.clone(), max_output_tokens: l.max_output_tokens, effort: l.effort.clone(), ..ServiceLines::default() }));
         }
         for (_, l) in self.transcribe.iter_mut().filter(|(n, l)| Ear::named(n) == Some(Ear::Custom) && !is(&l.service) && is(&l.url)) {
             l.service = Some(CUSTOM_EAR.into());
@@ -678,6 +683,7 @@ impl Config {
         if let Some(s) = self.service(&format!("provider.{name}"), l.service.as_deref().filter(|_| api == Api::Custom))? {
             (l.url, l.model, l.key_env) = (Some(s.url), Some(s.model), Some(s.key_env));
             (l.format, l.key_header, l.max_output_tokens) = (s.format, s.key_header, s.max_output_tokens);
+            l.coordinates = s.coordinates;
             if !s.effort.is_empty() { l.effort = Some(s.effort); }
         }
         if api == Api::OpenAi && l.speed.is_some() {
@@ -693,7 +699,7 @@ impl Config {
         Ok(Provider {
             name: if own { found.map_or(name, |f| f.0).trim().into() } else { api.name().into() },
             api,
-            format: l.format, key_header: l.key_header.filter(|s| !s.trim().is_empty()),
+            format: l.format, coordinates: l.coordinates, key_header: l.key_header.filter(|s| !s.trim().is_empty()),
             max_output_tokens: l.max_output_tokens,
             auth: l.auth.unwrap_or(base.auth),
             model: l.model.unwrap_or(base.model),

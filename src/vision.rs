@@ -4,7 +4,7 @@ use crate::afterwards::{Over, note, writer};
 use crate::action::{ACT, Action, Fields, WATCH, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, second_look_tools, steps, tools, wish_tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
-use crate::executor::{Closer, Seen};
+use crate::executor::{Closer, Confirmation, Seen};
 use crate::fast::{Fast, is_fast};
 use crate::frame::{FULL, Frame};
 use crate::ledger::{Hold, reported_cost, token_cost};
@@ -144,8 +144,17 @@ impl Ask {
 /// The longest silence of a request before the connection counts as dead: thinking makes none of it visible.
 const SILENT: Duration = Duration::from_secs(12);
 const SILENT_THINKING: Duration = Duration::from_secs(60);
-/// After this deadline an unverified target is returned without pressing.
-const SECOND_LOOK: Duration = Duration::from_millis(3500);
+/// Side questions with one-word answers keep their short deadline.
+const ONE_WORD_WAIT: Duration = Duration::from_millis(3500);
+/// Unknown relays, DeepSeek and a cold model get time to answer once, without speculative retries.
+const VERIFY_UNKNOWN: Duration = Duration::from_secs(30);
+const VERIFY_MIN: Duration = Duration::from_secs(12);
+const VERIFY_MAX: Duration = Duration::from_secs(45);
+
+fn verification_wait(pace: Duration, thinks: bool) -> Duration {
+    let measured = if pace.is_zero() { VERIFY_UNKNOWN } else { pace.saturating_mul(2).saturating_add(Duration::from_secs(2)) };
+    measured.max(if thinks { VERIFY_UNKNOWN } else { VERIFY_MIN }).min(VERIFY_MAX)
+}
 /// Whether something was meant for us is known after about half a second. Whoever takes so much longer is asked again.
 const MEANT: Duration = Duration::from_millis(2000);
 /// Nor for a note about a task that is over, and a computer at home may take a while.
@@ -697,7 +706,7 @@ impl Vision {
             self.book(hold, model, name, "", &r);
             anyhow::Ok(crate::wire::without_thoughts(&said).trim().to_string())
         };
-        tokio::time::timeout(SECOND_LOOK, ask).await.map_err(|_| "too late".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
+        tokio::time::timeout(ONE_WORD_WAIT, ask).await.map_err(|_| "too late".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
     }
 
     /// What is to be different from now on about what is kept for good. `words`: what the user said, and nothing else gets here, so nothing
@@ -831,23 +840,32 @@ impl Vision {
         let (me, tasks) = (self.clone(), tokio::runtime::Handle::current());
         Box::new(move |frame, at, what| {
             let (tx, rx) = std::sync::mpsc::channel();
+            let deadline=Instant::now()+me.verification_wait();
             let (size, from) = ((frame.w, frame.h), (frame.x, frame.y));
             let whole = Whole { screen: size, sent: size, scale: view.scale(frame.display) as f64, limit: me.limit() };
             let holds = (0..me.provider.second_look_times).filter_map(|_| ledger.hold(&me.provider.model, "", 0)).collect();
             let (me, log) = (me.clone(), log.clone());
             tasks.spawn(async move {
-                let (seen, mut entry) = me.look(whole, frame, (at.0 - from.0, at.1 - from.1), &what, holds).await;
+                let (seen, mut entry) = me.look_until(whole, frame, (at.0 - from.0, at.1 - from.1), &what, holds,deadline).await;
                 entry["on"] = log.private(&what);
                 log.ev("looked_before_pressing", entry);
                 // nobody waits for it any more if the user has said stop
                 let _ = tx.send(if let Seen::At(p) = seen { Seen::At((p.0 + from.0, p.1 + from.1)) } else { seen });
             });
-            rx
+            Confirmation { answer:rx,deadline }
         })
+    }
+
+    fn verification_wait(&self) -> Duration {
+        verification_wait(self.service().map_or(Duration::ZERO,|service|service.pace()),self.ponders())
     }
 
     /// Where a second look finds it, and what the log should know about that. `at`: where it is supposed to be.
     async fn look(&self, whole: Whole, frame: Arc<Frame>, at: (i32, i32), what: &str, holds: Vec<Hold>) -> (Seen, Value) {
+        self.look_until(whole,frame,at,what,holds,Instant::now()+self.verification_wait()).await
+    }
+
+    async fn look_until(&self, whole: Whole, frame: Arc<Frame>, at: (i32, i32), what: &str, holds: Vec<Hold>, deadline:Instant) -> (Seen, Value) {
         let t0 = Instant::now();
         let (near, quality) = (whole.near(at), self.quality);
         // what each answer says, and what went wrong
@@ -877,15 +895,16 @@ impl Vision {
             }
             false
         };
-        let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
-        let confirmed = agreed.as_ref().is_ok_and(|ok| *ok);
+        let agreed = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), asking).await;
+        let within_deadline=agreed.is_ok() && Instant::now()<=deadline;
+        let confirmed = within_deadline && agreed.as_ref().is_ok_and(|ok| *ok);
         let to = votes.pick(confirmed);
         let (over, failed) = (agreed.is_ok(), trouble.len());
-        let mut entry = json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
+        let mut entry = json!({"ms": t0.elapsed().as_millis() as u64,"deadline_ms":deadline.saturating_duration_since(t0).as_millis() as u64,"timed_out":!within_deadline, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble});
         if votes.missed > 0 {
             entry["not_here"] = json!(votes.missed);
         }
-        let verified = votes.accepted(attempts, confirmed, &whole, to);
+        let verified = within_deadline && votes.accepted(attempts, confirmed, &whole, to);
         let seen = match () {
             // who did not answer has not said so
             _ if over && votes.missed > votes.said.len() + failed => Seen::NotThere,
@@ -1215,6 +1234,18 @@ fn says_yes(r: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_verification_deadlines_cover_cold_and_measured_services_without_becoming_unbounded() {
+        let seconds=Duration::from_secs;
+        assert_eq!(verification_wait(Duration::ZERO,false),seconds(30),"a manual service and DeepSeek have no measured pace yet");
+        assert_eq!(verification_wait(seconds(1),false),seconds(12));
+        assert_eq!(verification_wait(seconds(8),false),seconds(18));
+        assert_eq!(verification_wait(seconds(1),true),seconds(30),"reasoning services need headroom even after an easy answer");
+        assert_eq!(verification_wait(seconds(40),false),seconds(45));
+        assert_eq!(verification_wait(Duration::MAX,true),seconds(45));
+        assert!(VERIFY_MAX<SILENT_THINKING,"the HTTP read timeout must not end verification before its own deadline");
+    }
 
     /// Feed calls (name, arguments) piece by piece, `n` characters at a time, and write down what comes out.
     fn read(calls: &[(&str, &str)], n: usize) -> Vec<String> {

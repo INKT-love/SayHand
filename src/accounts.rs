@@ -19,6 +19,7 @@ use std::time::Duration;
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceOptions {
     pub format: Option<crate::wire::Format>,
+    pub coordinates: Option<crate::wire::Places>,
     pub key_header: String,
     pub max_output_tokens: Option<u32>,
     pub effort: String,
@@ -243,6 +244,7 @@ fn listed(s: &Service) -> Lines {
     let section = format!("service.{}", s.id);
     listed.extend([
         (section.clone(), "format", s.format.map_or_else(|| text("auto"), |f| serde_json::to_string(&f).expect("format"))),
+        (section.clone(), "coordinates", s.coordinates.map_or_else(|| text("auto"), |c| serde_json::to_string(&c).expect("coordinates"))),
         (section.clone(), "key_header", text(s.key_header.as_deref().unwrap_or_default())),
         (section.clone(), "max_output_tokens", s.max_output_tokens.unwrap_or(0).to_string()),
         (section.clone(), "effort", text(&s.effort)),
@@ -443,7 +445,7 @@ impl Accounts {
         let service = |s: &Service| {
             let key = cfg.key(&s.key_env).ok();
             json!({"id": s.id, "name": s.name, "url": s.url, "host": s.host(), "key": key.is_some(), "tail": key.map_or(String::new(), |k| k.tail().into()), "work": s.model, "hear": s.speech_model,
-                "format": s.format.map_or_else(|| "auto".into(), |f| serde_json::to_value(f).unwrap().as_str().unwrap_or("auto").to_string()), "key_header": s.key_header, "max_output_tokens": s.max_output_tokens,
+                "format": s.format.map_or_else(|| "auto".into(), |f| serde_json::to_value(f).unwrap().as_str().unwrap_or("auto").to_string()), "coordinates": s.coordinates, "key_header": s.key_header, "max_output_tokens": s.max_output_tokens,
                 "effort": s.effort, "speech_protocol": s.speech_protocol, "backup": s.backup, "local": s.local()})
         };
         let hand = needs(&cfg.provider);
@@ -576,6 +578,9 @@ impl Accounts {
         }
         *(if side == Side::Work { &mut new.model } else { &mut new.speech_model }) = model.trim().into();
         if let Some(options) = options {
+            if side == Side::Work {
+                new.coordinates = options.coordinates;
+            }
             (new.format, new.key_header, new.max_output_tokens) = (options.format, Some(options.key_header.trim().into()).filter(|v: &String| !v.is_empty()), options.max_output_tokens);
             (new.effort, new.speech_protocol, new.backup) = (options.effort.trim().into(), options.speech_protocol.trim().into(), options.backup);
         }
@@ -788,7 +793,7 @@ mod tests {
         assert_eq!((&s["work"], &s["talk"]["mode"], &s["talk"]["mic"]), (&json!("custom"), &json!("open"), &json!(mics[0])));
         assert!(a.config().provider.precise && precise(&a)[1] == "precise-custom precise on");
         assert!(a.config().provider.pace == Pace::Fast && speeds(&a)[1] == "speed-custom speed fast", "chosen before there was one");
-        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": "", "format": "auto", "key_header": null, "max_output_tokens": null, "effort": "", "speech_protocol": "auto", "backup": false, "local": false}]);
+        let shown = json!([{"id": "mine", "name": own.name, "url": own.url, "host": "api.example.com:8443", "key": false, "tail": "", "work": "m", "hear": "", "format": "auto", "coordinates": null, "key_header": null, "max_output_tokens": null, "effort": "", "speech_protocol": "auto", "backup": false, "local": false}]);
         assert_eq!((&s["services"], &s["service"]), (&shown, &json!({"work": "mine", "hear": ""})));
         assert!(a.ready(), "whether it wants a key is its own business");
         // as it was delivered, but for who is used and the language
@@ -1089,6 +1094,7 @@ speech_protocol = "form"
         let service = Service {
             id: "manual".into(), name: "Gateway".into(), url: "https://gateway.example/v1".into(),
             model: "gpt-6.1-sol".into(), effort: "low".into(), format: Some(crate::wire::Format::Responses),
+            coordinates: Some(crate::wire::Places::Thousandths),
             key_header: Some("api-key".into()), max_output_tokens: Some(8192),
             speech_model: "asr".into(), speech_protocol: "form".into(), backup: true, ..Default::default()
         };
@@ -1096,6 +1102,7 @@ speech_protocol = "form"
         for (section, key, value) in listed(&service) { text = with_line(&text, &section, key, &value).unwrap(); }
         let actual = Config::from_text(&text).unwrap().services().pop().unwrap();
         assert_eq!((actual.format, actual.key_header.as_deref(), actual.max_output_tokens, actual.effort.as_str()), (service.format, Some("api-key"), Some(8192), "low"));
+        assert_eq!(actual.coordinates, Some(crate::wire::Places::Thousandths));
         assert!(actual.backup && actual.speech_protocol == "form");
         assert!(!text.contains("unit-test-key"));
     }
