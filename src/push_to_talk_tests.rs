@@ -685,32 +685,56 @@ async fn the_bar_is_there_from_the_last_word_until_it_is_done_and_something_in_i
     assert_eq!(bar(&mut r), None);
 }
 
-#[tokio::test]
-async fn the_pointer_waits_for_the_next_thing_with_a_key_as_well() {
-    let mut r = held("pointer-waits", None);
+fn click_by_typing(mut r: Rig) -> Rig {
     r.a.cfg.model.quick = false;
     r.a.tip = crate::overlay::Tip::new(crate::overlay::NoPointer, Duration::ZERO);
-    let out = |r: &mut Rig| {
-        r.a.show_bar();
-        r.a.tip.get().is_some()
-    };
     r.a.tip.at(100, 100);
-    assert!(!out(&mut r));
+    assert!(r.a.tip.get().is_none());
     r.type_in("点这个");
     let id = r.flight();
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.a.tip.at(100, 100);
-    assert!(out(&mut r));
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_some(), "it stays while at work");
     r.done(true);
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
+    r.a.show_bar();
+    r
+}
+
+#[tokio::test]
+async fn without_continuous_listening_the_pointer_only_rests() {
+    let mut r = held("pointer-rests", None);
+    r.a.cfg.mouse.rest_s = 5.5;
+    let mut r = click_by_typing(r);
     r.a.task.finished = r.a.task.finished.map(|t| t - Duration::from_secs(5));
     r.silence(5000);
     assert!(r.a.task.steps.is_empty(), "the task is gone");
-    assert!(out(&mut r), "but it was over only a moment ago");
+    assert!(r.a.tip.get().is_some(), "it still rests");
+    r.a.was_done = r.a.was_done.map(|t| t - Duration::from_secs(1));
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_none(), "no extra time on standby");
+
+    let mut quiet = rig("pointer-quiet");
+    quiet.a.quiet = true;
+    for mut r in [quiet, held_in_pieces("pointer-key")] {
+        r.a.cfg.mouse.rest_s = 0.0;
+        let r = click_by_typing(r);
+        assert!(r.a.task.finished.is_some() && r.a.tip.get().is_none(), "even before the task is cleared");
+    }
+}
+
+#[tokio::test]
+async fn while_listening_the_pointer_stands_by_even_after_typing() {
+    let mut r = rig("pointer-waits");
+    r.a.cfg.mouse.rest_s = 0.0;
+    let mut r = click_by_typing(r);
+    assert!(r.a.tip.get().is_some());
     let over = r.a.standby();
-    r.a.was_done = r.a.was_done.map(|t| t - over);
-    assert!(!out(&mut r));
+    r.a.task.finished = r.a.task.finished.map(|t| t - over);
+    r.a.show_bar();
+    assert!(r.a.tip.get().is_none());
 }
 
 #[tokio::test]

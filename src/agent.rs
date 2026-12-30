@@ -1480,7 +1480,8 @@ impl Agent {
     /// Our pointer waits where it did something last, also for a while after the end: one small thing often follows the other, and between them
     /// it does not matter who judges what is said, or that half a sentence led to nothing. But only work brings it out.
     fn pointer_stays(&self, bar: Option<&Bar>) -> bool {
-        let lately = [self.task.finished, self.was_done].iter().flatten().any(|t| t.elapsed() < self.standby());
+        let wait = if self.whole() { Duration::from_secs_f64(self.cfg.mouse.rest_s) } else { self.standby() };
+        let lately = [self.task.finished, self.was_done].iter().flatten().any(|t| t.elapsed() < wait);
         self.under_way() || self.stays && (lately || bar.is_some_and(|b| b.stop))
     }
 

@@ -57,6 +57,8 @@ F frame::tests::local_freshness_still_honors_own_marks_and_continuous_animation
 F frame::tests::tiny_target_details_are_not_diluted_by_the_broad_guard
 
 [pointer]
+* agent::tests::push_to_talk_tests::without_continuous_listening_the_pointer_only_rests
+* agent::tests::push_to_talk_tests::while_listening_the_pointer_stands_by_even_after_typing
 * annotate::tests::the_button_follows_the_real_mouse
 * app::tests::moving_and_saving_a_style_do_not_undo_each_other_or_restart_work
 * ball::tests::animated_buttons_and_input_use_the_same_negative_screen_coordinates

@@ -112,7 +112,7 @@ usd_per_hour = 0.058               # for cost tracking only
 
 [mouse]
 size = 20                          # pointer overlay size in px at 100% scaling
-rest_s = 4.0                       # hide the overlay after this many idle seconds; it stays while a task is going on and for stand_by_s after it
+rest_s = 4.0                       # the pointer stays during a task, then returns to the ball after this many seconds unless listening continuously (see stand_by_s)
 speed = "fast"                     # how the pointer moves: fast | slow, easy to follow with the eye
 fast_ms = [180, 260, 520]          # how long it takes on its way with speed = "fast", in ms: for any way, more for each 1000 px, and at most. It never presses before it is there
 in_a_row_ms = [110, 170, 320]      # the same from one step of an answer to the next
@@ -135,7 +135,7 @@ max_settle_ms = 1500               # take the screenshot after this long even if
 [session]
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
 go_on_s = 0.8                      # after a click or key of yours, look again and go on from there once you have kept still this long (moving the mouse does not count); longer each time it happens; 0: wait for your words
-stand_by_s = 60                    # stay ready for so many seconds after a task is done: what you say then goes to the model at once, and the pointer stays where it is (0-3600)
+stand_by_s = 60                    # with continuous listening, stay ready for this many seconds after a task: speech goes straight to the model and the pointer stays put (0-3600)
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
 wait_screen_s = 600                # look again after waiting this long for the screen to change
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never. Only with GPT Live, silence costs nothing with the others
