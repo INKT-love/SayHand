@@ -8,6 +8,7 @@ const html = fs.readFileSync(path.join(__dirname, "../../assets/settings.html"),
 function fixture(variant = "A") {
   return {
     first: false, page: "", lang: "zh", work: "custom", hear: "deepseek",
+    ball: { anchor: "top_center", offset_x: 0, offset_y: 0, scale: 1, style: "default", icon: "", tray: "always", remembered: false },
     build: { variant }, speech_status: { paused: false, voice_error: null, suspended: 0, resume_name: null },
     service: { work: "manual", hear: "" },
     services: [{ id: "manual", name: "My gateway", url: "https://gateway.example/v1", host: "gateway.example", key: true, tail: "test", work: "gpt-6.1-sol", hear: "", full: { work: "", hear: "" }, after: { work: null, hear: null }, format: "responses", key_header: "api-key", max_output_tokens: 8192, effort: "low", speech_protocol: "form", backup: false, local: false }],
@@ -375,5 +376,166 @@ test("only a matching model and protocol show a measured click grid", () => {
   assert.match(ui.find("coordinate-note").textContent, /检测结果.*500, 500/);
   ui.input("c-url", "https://different.example/v1");
   assert.match(ui.find("coordinate-note").textContent, /未校准/);
+  ui.close();
+});
+
+test('home has one quiet entry and the options stay on a child page', () => {
+  const ui = mount();
+  assert.equal(ui.find('ball-options').textContent, '悬浮球与托盘');
+  assert.equal(ui.dom.window.document.getElementById('ball-anchor'), null);
+  ui.click('ball-options');
+  assert.equal(ui.find('ball-save').disabled, true);
+  assert.deepEqual([...ui.find('ball-anchor').options].map(x => x.value), ['top_left', 'top_center', 'top_right', 'bottom_left', 'bottom_center', 'bottom_right']);
+  assert.deepEqual([...ui.find('ball-tray').options].map(x => x.value), ['always', 'active', 'never']);
+  assert.deepEqual([...ui.find('ball-style').options].map(x => x.value), ['default', 'mono']);
+  assert.equal(ui.dom.window.document.getElementById('ball-display').tagName, 'P');
+  assert.equal(ui.dom.window.document.getElementById('ball-status_file'), null);
+  assert.match(ui.find('ball-recovery').textContent, /再次启动.*显示小球.*打开设置/);
+  assert.equal(ui.messages.some(m => ['ball-set', 'ball-reset', 'test', 'models', 'connect', 'hear'].includes(m.do)), false);
+  ui.click('back');
+  assert.ok(ui.find('ball-options'));
+  ui.close();
+});
+
+test('signed offsets and percentage scale save only edited fields', () => {
+  const ui = mount(); ui.click('ball-options');
+  ui.input('ball-offset_x', '-32768');
+  ui.input('ball-offset_y', '32768');
+  ui.input('ball-scale', '65');
+  ui.input('ball-anchor', 'bottom_right', 'change');
+  ui.click('ball-save');
+  const saved = ui.messages.findLast(m => m.do === 'ball-set');
+  assert.deepEqual(saved.changes, { offset_x: -32768, offset_y: 32768, scale: .65, anchor: 'bottom_right' });
+  assert.equal('display' in saved.changes, false);
+  assert.equal('status_file' in saved.changes, false);
+  assert.equal('icon' in saved.changes, false);
+  assert.equal(ui.find('ball-anchor').disabled, true);
+  ui.send('ball-saved', { request_id: saved.request_id, ok: true, ball: { ...fixture().ball, ...saved.changes } });
+  assert.equal(ui.find('ball-anchor').disabled, false);
+  assert.equal(ui.find('ball-save').disabled, true);
+  assert.match(ui.find('ball-feedback').textContent, /已保存/);
+  ui.close();
+});
+
+test('a concurrent drag refresh preserves the draft DOM and latest untouched position', () => {
+  const ui = mount(); ui.click('ball-options');
+  ui.input('ball-style', 'mono', 'change');
+  const draft = ui.find('ball-style');
+  const next = fixture(); next.ball.offset_x = 210; next.ball.offset_y = -20; next.ball.remembered = true;
+  ui.send('state', { state: next });
+  assert.equal(ui.find('ball-style'), draft);
+  assert.equal(draft.value, 'mono');
+  assert.equal(ui.find('ball-offset_x').value, '210');
+  assert.equal(ui.find('ball-offset_y').value, '-20');
+  assert.match(ui.find('ball-display').textContent, /已记住/);
+  ui.click('ball-save');
+  assert.deepEqual(ui.messages.findLast(m => m.do === 'ball-set').changes, { style: 'mono' });
+  ui.close();
+});
+
+test('reset sends no stale fields, restores following and retains other unsaved appearance changes', () => {
+  const state = fixture(); state.ball.remembered = true; state.ball.anchor = 'bottom_left'; state.ball.offset_x = 44;
+  const ui = mount(state); ui.click('ball-options');
+  ui.input('ball-offset_x', '12'); ui.input('ball-scale', '85');
+  ui.click('ball-reset');
+  const reset = ui.messages.findLast(m => m.do === 'ball-reset');
+  assert.equal('changes' in reset, false);
+  ui.send('ball-saved', { request_id: reset.request_id, ok: true, ball: fixture().ball });
+  assert.equal(ui.find('ball-anchor').value, 'top_center');
+  assert.equal(ui.find('ball-offset_x').value, '0');
+  assert.equal(ui.find('ball-scale').value, '85');
+  assert.match(ui.find('ball-display').textContent, /跟随当前/);
+  ui.click('ball-save');
+  assert.deepEqual(ui.messages.findLast(m => m.do === 'ball-set').changes, { scale: .85 });
+  ui.close();
+});
+
+test('invalid offsets and scale cannot be submitted', () => {
+  for (const [key, value] of [['offset_x', '32769'], ['offset_y', '-32769'], ['offset_x', '1.5'], ['offset_x', ''], ['scale', '64'], ['scale', '151'], ['scale', '100.5'], ['scale', '1e2']]) {
+    const ui = mount(); ui.click('ball-options'); ui.input('ball-' + key, value);
+    assert.equal(ui.find('ball-save').disabled, true, key + '=' + value);
+    assert.match(ui.find('ball-feedback').textContent, /整数/);
+    ui.click('ball-save');
+    assert.equal(ui.messages.some(m => m.do === 'ball-set'), false);
+    ui.close();
+  }
+});
+
+test('PNG paths are explicit, local and clearable', () => {
+  const s = fixture(); s.ball.icon = 'old.png';
+  const ui = mount(s); ui.click('ball-options');
+  for (const invalid of ['https://example.invalid/icon.png', 'icon.jpg', 'relative.svg', '\\\\server\\icon.png', '//server/icon.png']) {
+    ui.input('ball-icon', invalid);
+    assert.equal(ui.find('ball-save').disabled, true);
+  }
+  ui.input('ball-icon', 'icons/My custom.PNG'); ui.click('ball-save');
+  const save = ui.messages.findLast(m => m.do === 'ball-set');
+  assert.deepEqual(save.changes, { icon: 'icons/My custom.PNG' });
+  ui.send('ball-saved', { request_id: save.request_id, ok: true, ball: { ...s.ball, icon: 'icons/My custom.PNG' } });
+  ui.input('ball-icon', ''); ui.click('ball-save');
+  assert.deepEqual(ui.messages.findLast(m => m.do === 'ball-set').changes, { icon: '' });
+  assert.equal(ui.messages.some(m => ['test', 'connect', 'models'].includes(m.do)), false);
+  ui.close();
+});
+
+test('save errors stay plain text and retain the patch for a manual retry', () => {
+  const ui = mount(); ui.click('ball-options'); ui.input('ball-tray', 'never', 'change'); ui.click('ball-save');
+  const saved = ui.messages.findLast(m => m.do === 'ball-set');
+  ui.send('ball-saved', { request_id: saved.request_id, ok: false, why: '<img src=x onerror=alert(1)>', ball: fixture().ball });
+  assert.equal(ui.find('ball-tray').value, 'never');
+  assert.equal(ui.find('ball-feedback').textContent, '<img src=x onerror=alert(1)>');
+  assert.equal(ui.dom.window.document.querySelector('img'), null);
+  assert.equal(ui.messages.filter(m => m.do === 'ball-set').length, 1);
+  ui.click('ball-save');
+  assert.equal(ui.messages.filter(m => m.do === 'ball-set').length, 2);
+  ui.close();
+});
+
+test('returning a control to its current value leaves no patch', () => {
+  const ui = mount(); ui.click('ball-options');
+  ui.input('ball-offset_x', '4'); ui.input('ball-offset_x', '0');
+  assert.equal(ui.find('ball-save').disabled, true);
+  ui.click('back');
+  assert.equal(ui.messages.some(m => m.do === 'ball-set'), false);
+  ui.close();
+});
+
+test('English text and a direct ball route work without exposing a monitor identifier', () => {
+  const s = fixture(); s.lang = "en"; s.page = 'ball'; s.ball.remembered = true;
+  const ui = mount(s);
+  assert.match(ui.dom.window.document.querySelector('h1').textContent, /Ball & tray/);
+  assert.equal(ui.find('ball-scale').value, '100');
+  assert.match(ui.find('ball-recovery').textContent, /start SayHand again.*show it.*open settings/);
+  assert.match(ui.find('ball-display').textContent, /remembered display/);
+  assert.match(ui.find('ball-icon').placeholder, /PNG/);
+  assert.equal(ui.find('ball-anchor').options.length, 6);
+  ui.close();
+});
+
+test('a reply from an older visit cannot clear or overwrite a newer patch', () => {
+  const ui = mount(); ui.click('ball-options'); ui.input('ball-style', 'mono', 'change'); ui.click('ball-save');
+  const old = ui.messages.findLast(m => m.do === 'ball-set');
+  ui.click('back'); ui.click('ball-options'); ui.input('ball-tray', 'never', 'change');
+  ui.send('ball-saved', { request_id: old.request_id, ok: true, ball: { ...fixture().ball, offset_x: 999, style: 'mono' } });
+  assert.equal(ui.find('ball-offset_x').value, '0');
+  assert.equal(ui.find('ball-tray').value, 'never');
+  ui.click('ball-save');
+  assert.deepEqual(ui.messages.findLast(m => m.do === 'ball-set').changes, { tray: 'never' });
+  ui.close();
+});
+
+test("B speech and drag notifications do not wipe a pending layout draft", () => {
+  const s = fixture("B"), ui = mount(s);
+  ui.click("ball-options");
+  ui.input("ball-scale", "115");
+  const field = ui.find("ball-scale");
+  ui.send("speech-status", {status: {paused: false, suspended: 1, resume_name: "整理笔记"}});
+  s.ball.offset_y = 36;
+  ui.send("state", { state: s });
+  assert.equal(ui.find("ball-scale"), field);
+  assert.equal(field.value, "115");
+  assert.equal(ui.find("ball-offset_y").value, "36");
+  ui.click("ball-save");
+  assert.deepEqual(ui.messages.findLast(x => x.do === "ball-set").changes, {scale: 1.15});
   ui.close();
 });

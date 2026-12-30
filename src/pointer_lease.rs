@@ -32,16 +32,26 @@ pub struct Verdict {
     pub warp: Option<Point>,
 }
 
-/// The second part: whether we hold keys down.
-pub struct Lease(Mutex<State>, AtomicBool);
+/// Pointer state, keys held by the executor, and a pending press on the ball.
+pub struct Lease(Mutex<State>, AtomicBool, AtomicBool);
 
 impl Default for Lease {
     fn default() -> Self {
-        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None, clicked: None, typed: None }), AtomicBool::new(false))
+        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None, clicked: None, typed: None }), AtomicBool::new(false), AtomicBool::new(false))
     }
 }
 
 impl Lease {
+    /// A press on the ball is undecided until it becomes a click or a drag.
+    /// This holds back executor input without invalidating the task generation.
+    pub fn ball_press(&self, down: bool) {
+        self.2.store(down, Ordering::Release);
+    }
+
+    pub fn ball_pressed(&self) -> bool {
+        self.2.load(Ordering::Acquire)
+    }
+
     /// The user moved the real mouse less than `gap` ago.
     pub fn in_use(&self, gap: Duration) -> bool {
         self.0.lock().unwrap().moved.is_some_and(|t| t.elapsed() < gap)

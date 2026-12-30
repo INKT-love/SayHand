@@ -62,6 +62,12 @@ pub enum GuardEv {
     Session(bool),
     /// Something at the top of the screen was pressed that is no business of the work.
     Front(Press),
+    /// A real left-button drag of the ball. These are only for the application, never the agent.
+    BallDrag {
+        start: (i32, i32),
+        at: (i32, i32),
+        done: bool,
+    },
     /// Try once more what has failed.
     Again,
 }
@@ -73,6 +79,21 @@ pub enum Mouse {
     /// Button number, pressed or released.
     Button(u8, bool),
     Wheel,
+}
+
+struct BallDrag {
+    start: (i32, i32),
+    at: (i32, i32),
+    moved: bool,
+}
+
+/// Thread exit, hook removal and unwinding must not leave the executor waiting.
+struct BallBarrier(Arc<Lease>);
+
+impl Drop for BallBarrier {
+    fn drop(&mut self) {
+        self.0.ball_press(false);
+    }
 }
 
 /// Pure decision logic, so it can be tested without hooks.
@@ -95,11 +116,31 @@ pub struct Core {
     hidden: u8,
     /// This press is on a menu that belongs to what the user types for us.
     on_our_menu: bool,
+    ball_drag: Option<BallDrag>,
+    drag_size: (i32, i32),
+    _ball_barrier: BallBarrier,
 }
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0, on_our_menu: false }
+        Self {
+            toggle,
+            confirm,
+            _ball_barrier: BallBarrier(lease.clone()),
+            lease,
+            marks,
+            stop,
+            last_esc: None,
+            swallowed: None,
+            talk: None,
+            talking: None,
+            chord: None,
+            ours: 0,
+            hidden: 0,
+            on_our_menu: false,
+            ball_drag: None,
+            drag_size: (4, 4),
+        }
     }
 
     /// The user holds this to talk, see `keys::to_hold`.
@@ -118,15 +159,19 @@ impl Core {
 
     /// One key event from Windows: what is to be said about it, whether other programs hear of it, and what they are told instead.
     pub fn press(&mut self, (vk, scan): (u16, u32), down: bool, injected: bool, held: u8, now: Instant) -> (Vec<GuardEv>, bool, Vec<(u16, bool)>) {
+        let canceled = if down && !injected { self.cancel_ball_drag() } else { None };
         if !injected && self.half_of_altgr(vk, scan) {
-            return (vec![], true, vec![]);
+            return (canceled.into_iter().collect(), true, vec![]);
         }
         // Esc and the volume mean the same whatever is held to talk
         let alone = vk == ESC || VOLUME.contains(&vk);
         let (mut step, mut held) = (crate::chord::Step::default(), held);
         if !injected && let Some(c) = &mut self.chord {
             if modifier(vk) != 0 {
-                let s = c.modifier(vk, scan, down, held, now);
+                let mut s = c.modifier(vk, scan, down, held, now);
+                if let Some(ev) = canceled {
+                    s.evs.insert(0, ev);
+                }
                 return (s.evs, s.hide, s.tell);
             }
             if down && !alone {
@@ -140,6 +185,9 @@ impl Core {
         // one of our own hotkeys: the others learn only of its modifiers
         if hide {
             step.tell.pop();
+        }
+        if let Some(ev) = canceled {
+            step.evs.insert(0, ev);
         }
         step.evs.extend(ev);
         (step.evs, hide || step.hide, step.tell)
@@ -216,10 +264,35 @@ impl Core {
 
     /// What a press on the mouse means for the keys that are held: `mouse` says what it means for everything else.
     fn clicked(&mut self, m: Mouse, injected: bool, now: Instant) -> Vec<GuardEv> {
-        match &mut self.chord {
+        let canceled = if !injected && matches!(m, Mouse::Button(_, true) | Mouse::Wheel) { self.cancel_ball_drag() } else { None };
+        let mut events = match &mut self.chord {
             Some(c) if !injected && matches!(m, Mouse::Button(_, true) | Mouse::Wheel) => c.clicked(now),
             _ => vec![],
+        };
+        if let Some(ev) = canceled {
+            events.insert(0, ev);
         }
+        events
+    }
+
+    /// A different gesture abandons typing, but the hidden left-button release still belongs to us.
+    fn cancel_ball_drag(&mut self) -> Option<GuardEv> {
+        let drag = self.ball_drag.take()?;
+        let hand = self.lease.home().unwrap_or(drag.at);
+        self.marks.mouse_at(hand.0, hand.1);
+        drag.moved.then_some(GuardEv::BallDrag { start: drag.start, at: drag.start, done: true })
+    }
+
+    /// Called after the sink has seen every event from this real input. A
+    /// short click bumps generation before the executor's barrier is lifted.
+    fn dispatched(&self) {
+        if self.ball_drag.is_none() && self.lease.ball_pressed() {
+            self.lease.ball_press(false);
+        }
+    }
+
+    fn crossed_drag_size(&self, start: (i32, i32), at: (i32, i32)) -> bool {
+        (i64::from(at.0) - i64::from(start.0)).abs() >= i64::from(self.drag_size.0.max(1)) || (i64::from(at.1) - i64::from(start.1)).abs() >= i64::from(self.drag_size.1.max(1))
     }
 
     /// `at`: where the pointer is with this event.
@@ -235,6 +308,21 @@ impl Core {
         match m {
             Mouse::Move(dx, dy) => {
                 let v = self.lease.on_move((dx, dy), now);
+                // The OS pointer may be at an executor's target. on_move first updates the user's hand.
+                let hand = v.warp.or_else(|| self.lease.home()).unwrap_or(at);
+                if let Some(mut drag) = self.ball_drag.take() {
+                    self.marks.mouse_at(hand.0, hand.1);
+                    if self.stop.bounds().is_none() {
+                        let ev = drag.moved.then_some(GuardEv::BallDrag { start: drag.start, at: drag.start, done: true });
+                        return (ev, v);
+                    }
+                    let changed = hand != drag.at;
+                    drag.at = hand;
+                    drag.moved |= self.crossed_drag_size(drag.start, hand);
+                    let ev = (drag.moved && changed).then_some(GuardEv::BallDrag { start: drag.start, at: hand, done: false });
+                    self.ball_drag = Some(drag);
+                    return (ev, v);
+                }
                 // while the pointer is on loan it is not where the user's mouse is
                 if !v.hide {
                     self.marks.mouse_at(at.0, at.1);
@@ -242,6 +330,22 @@ impl Core {
                 (None, v)
             }
             Mouse::Button(b, false) => {
+                if b == 0
+                    && let Some(mut drag) = self.ball_drag.take()
+                {
+                    self.hidden &= !1;
+                    // Releasing does not move the hand. The executor may just have returned a
+                    // loan while its SetCursorPos has not reached the hook yet.
+                    let hand = self.lease.home().unwrap_or(drag.at);
+                    self.marks.mouse_at(hand.0, hand.1);
+                    drag.moved |= self.crossed_drag_size(drag.start, hand);
+                    let ev = if drag.moved {
+                        Some(GuardEv::BallDrag { start: drag.start, at: hand, done: true })
+                    } else {
+                        (self.stop.at(hand.0, hand.1) == Some(Press::Ball)).then_some(GuardEv::Front(Press::Ball))
+                    };
+                    return (ev, Verdict { hide: true, warp: None });
+                }
                 let hide = self.hidden & (1 << b) != 0;
                 self.hidden &= !(1 << b);
                 if !hide {
@@ -251,6 +355,9 @@ impl Core {
                 (None, Verdict { hide, warp: None })
             }
             Mouse::Button(b, true) => {
+                if b == 0 && self.hidden & 1 != 0 {
+                    return (None, Verdict { hide: true, warp: None });
+                }
                 // such as paste. It may lie on our buttons, and what is typed for us is no takeover
                 if self.on_our_menu {
                     return (None, Verdict::default());
@@ -262,6 +369,12 @@ impl Core {
                         return (None, Verdict::default());
                     }
                     self.hidden |= 1 << b;
+                    if b == 0 && p == Press::Ball {
+                        self.lease.ball_press(true);
+                        self.marks.mouse_at(hand.0, hand.1);
+                        self.ball_drag = Some(BallDrag { start: hand, at: hand, moved: false });
+                        return (None, Verdict { hide: true, warp: None });
+                    }
                     let ev = match p {
                         _ if b == 1 => GuardEv::Front(Press::Menu),
                         Press::Stop => GuardEv::Halt,
@@ -313,6 +426,7 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let (Some((core, sink)), false) = (s, ours) else { return (false, vec![]) };
             let (evs, hide, tell) = core.press((k.vkCode as u16, k.scanCode), down, injected, held(), Instant::now());
             evs.into_iter().for_each(sink);
+            core.dispatched();
             (hide, tell)
         });
         // outside the borrow above: this calls the hook again
@@ -362,6 +476,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
             if let Some(g) = g {
                 sink(g);
             }
+            core.dispatched();
             v
         });
         // outside the borrow above: moving the pointer may call this hook again
@@ -386,11 +501,12 @@ impl Drop for Hooks {
 
 /// Install the hooks on a dedicated thread. `generation` is bumped right inside the hook, so the executor stops without
 /// waiting for any other thread.
-pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
+pub fn start(mut core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
+        core.drag_size = (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1));
         let sink = move |ev| {
-            if matches!(ev, GuardEv::Takeover(..) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
+            if interrupts(&ev) {
                 generation.fetch_add(1, Ordering::Relaxed);
             }
             on(ev)
@@ -407,6 +523,10 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
         let _ = (UnhookWindowsHookEx(keys), UnhookWindowsHookEx(mouse));
     });
     rx.recv()?
+}
+
+fn interrupts(ev: &GuardEv) -> bool {
+    matches!(ev, GuardEv::Takeover(..) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball))
 }
 
 #[cfg(test)]
@@ -443,6 +563,220 @@ mod tests {
 
     fn core() -> Desk {
         with_marks(Watch::default())
+    }
+
+    fn ball() -> (Core, StopButton) {
+        let stop = StopButton::default();
+        stop.set_all(vec![(Press::Stop, [180, 100, 200, 140]), (Press::Yes, [200, 100, 220, 140]), (Press::No, [220, 100, 240, 140]), (Press::Ball, [100, 100, 240, 140])]);
+        let mut c = with(Watch::default(), stop.clone()).c;
+        c.drag_size = (4, 6);
+        (c, stop)
+    }
+
+    /// Match the hook's full mouse route, including chord/cancellation events.
+    fn real_mouse(c: &mut Core, m: Mouse, at: (i32, i32), now: Instant) -> (Vec<GuardEv>, Verdict) {
+        let mut events = c.clicked(m, false, now);
+        let (event, verdict) = c.mouse(m, at, false, now);
+        events.extend(event);
+        c.dispatched();
+        (events, verdict)
+    }
+
+    #[test]
+    fn ball_barrier_is_immediate_but_a_short_click_dispatches_before_it_is_released() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        real_mouse(&mut c, Mouse::Button(0, true), (110, 110), now);
+        assert!(c.lease.ball_pressed());
+        let (event, _) = c.mouse(Mouse::Button(0, false), (110, 110), false, now);
+        assert_eq!(event, Some(GuardEv::Front(Press::Ball)));
+        assert!(c.lease.ball_pressed(), "the native sink must bump generation first");
+        c.dispatched();
+        assert!(!c.lease.ball_pressed());
+    }
+
+    #[test]
+    fn annotation_hover_is_current_without_another_move_after_a_ball_drag() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        real_mouse(&mut c, Mouse::Button(0, true), (110, 110), now);
+        real_mouse(&mut c, Mouse::Move(200, 150), (310, 260), now);
+        real_mouse(&mut c, Mouse::Button(0, false), (310, 260), now);
+        assert_eq!(c.marks.mouse().0, (310., 260.));
+        assert!(!c.lease.ball_pressed());
+    }
+
+    #[test]
+    fn a_drag_and_its_cancellation_sync_annotation_hover_to_the_real_hand() {
+        for cancel in [false, true] {
+            let (mut c, _) = ball();
+            let now = Instant::now();
+            c.lease.begin(|| (110, 110), Duration::from_secs(5));
+            real_mouse(&mut c, Mouse::Button(0, true), (700, 700), now);
+            real_mouse(&mut c, Mouse::Move(30, 10), (730, 710), now);
+            assert_eq!(c.marks.mouse().0, (140., 120.));
+            if cancel {
+                let _ = c.press((ESC, 0), true, false, 0, now);
+                c.dispatched();
+            } else {
+                real_mouse(&mut c, Mouse::Button(0, false), (700, 700), now);
+            }
+            assert_eq!(c.marks.mouse().0, (140., 120.));
+            assert!(!c.lease.ball_pressed());
+        }
+    }
+
+    #[test]
+    fn injected_events_keep_the_ball_barrier_and_dropping_the_hook_core_releases_it() {
+        let (mut c, _) = ball();
+        let lease = c.lease.clone();
+        let now = Instant::now();
+        real_mouse(&mut c, Mouse::Button(0, true), (110, 110), now);
+        for input in [Mouse::Button(0, false), Mouse::Move(20, 0)] {
+            c.mouse(input, (130, 110), true, now);
+            c.dispatched();
+            assert!(lease.ball_pressed());
+        }
+        drop(c);
+        assert!(!lease.ball_pressed());
+    }
+
+    #[test]
+    fn a_ball_click_waits_for_release_and_does_not_take_over_while_down() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let hidden = Verdict { hide: true, warp: None };
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, true), (110, 110), now), (vec![], hidden));
+        assert_eq!(real_mouse(&mut c, Mouse::Move(3, 5), (113, 115), now), (vec![], Verdict::default()));
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), (113, 115), now), (vec![GuardEv::Front(Press::Ball)], Verdict { hide: true, warp: None }));
+        assert!(!c.lease.just_used(Duration::from_secs(1), Duration::from_secs(1)));
+        assert!(c.ball_drag.is_none());
+    }
+
+    #[test]
+    fn crossing_either_drag_threshold_moves_the_ball_and_never_types() {
+        for movement in [(4, 0), (0, 6), (-4, 0), (0, -6)] {
+            let (mut c, _) = ball();
+            let now = Instant::now();
+            let start = (110, 110);
+            real_mouse(&mut c, Mouse::Button(0, true), start, now);
+            let at = (start.0 + movement.0, start.1 + movement.1);
+            assert_eq!(real_mouse(&mut c, Mouse::Move(movement.0, movement.1), at, now).0, vec![GuardEv::BallDrag { start, at, done: false }]);
+            assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), at, now), (vec![GuardEv::BallDrag { start, at, done: true }], Verdict { hide: true, warp: None }));
+            assert!(c.ball_drag.is_none());
+            assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), at, now), (vec![], Verdict::default()));
+        }
+    }
+
+    #[test]
+    fn dragging_across_buttons_or_back_to_the_start_does_not_activate_them() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        assert_eq!(real_mouse(&mut c, Mouse::Move(80, 0), (190, 110), now).0, vec![GuardEv::BallDrag { start, at: (190, 110), done: false }]);
+        assert_eq!(real_mouse(&mut c, Mouse::Move(-80, 0), start, now).0, vec![GuardEv::BallDrag { start, at: start, done: false }]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), start, now).0, vec![GuardEv::BallDrag { start, at: start, done: true }]);
+    }
+
+    #[test]
+    fn safety_buttons_right_click_and_the_input_field_keep_their_immediate_behavior() {
+        let (mut c, stop) = ball();
+        let now = Instant::now();
+        for (button, at, event) in [(0, (190, 110), GuardEv::Halt), (0, (210, 110), GuardEv::Confirm), (0, (230, 110), GuardEv::Refuse), (1, (110, 110), GuardEv::Front(Press::Menu))] {
+            assert_eq!(real_mouse(&mut c, Mouse::Button(button, true), at, now), (vec![event], Verdict { hide: true, warp: None }));
+            assert!(c.ball_drag.is_none());
+            real_mouse(&mut c, Mouse::Button(button, false), at, now);
+        }
+        stop.set_all(vec![(Press::Field, [100, 100, 240, 140])]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, true), (110, 110), now), (vec![], Verdict::default()));
+        assert!(c.ball_drag.is_none());
+    }
+
+    #[test]
+    fn a_borrowed_pointer_uses_the_users_hand_for_every_drag_event() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        c.lease.begin(|| start, Duration::from_secs(5));
+        assert!(real_mouse(&mut c, Mouse::Button(0, true), (700, 700), now).0.is_empty());
+        assert_eq!(real_mouse(&mut c, Mouse::Move(10, 2), (710, 702), now), (vec![GuardEv::BallDrag { start, at: (120, 112), done: false }], Verdict { hide: true, warp: None }));
+        assert_eq!(c.lease.end(), Some((120, 112)));
+        assert_eq!(
+            real_mouse(&mut c, Mouse::Button(0, false), (700, 700), now),
+            (vec![GuardEv::BallDrag { start, at: (120, 112), done: true }], Verdict { hide: true, warp: None }),
+            "the executor's old target never becomes the hand on release"
+        );
+    }
+
+    #[test]
+    fn an_expiring_pointer_loan_keeps_its_warp_and_the_drag_uses_that_position() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        c.lease.begin(|| start, Duration::ZERO);
+        real_mouse(&mut c, Mouse::Button(0, true), (700, 700), now);
+        assert_eq!(
+            real_mouse(&mut c, Mouse::Move(10, 0), (710, 700), Instant::now()),
+            (vec![GuardEv::BallDrag { start, at: (120, 110), done: false }], Verdict { hide: true, warp: Some((120, 110)) })
+        );
+        assert_eq!(c.lease.home(), None);
+    }
+
+    #[test]
+    fn injected_input_never_starts_moves_or_finishes_a_user_drag() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        assert_eq!(c.mouse(Mouse::Button(0, true), start, true, now), (None, Verdict::default()));
+        assert!(c.ball_drag.is_none());
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        for m in [Mouse::Move(40, 0), Mouse::Button(0, false), Mouse::Button(1, true)] {
+            assert!(c.clicked(m, true, now).is_empty());
+            assert_eq!(c.mouse(m, (150, 110), true, now), (None, Verdict::default()));
+        }
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), start, now).0, vec![GuardEv::Front(Press::Ball)]);
+    }
+
+    #[test]
+    fn keyboard_or_a_second_mouse_gesture_cancels_preview_and_swallow_the_left_release() {
+        let (mut c, _) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        real_mouse(&mut c, Mouse::Move(10, 0), (120, 110), now);
+        let (events, _, _) = c.press((ESC, 0), true, false, 0, now);
+        assert_eq!(events, vec![GuardEv::BallDrag { start, at: start, done: true }]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), (120, 110), now), (vec![], Verdict { hide: true, warp: None }));
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        real_mouse(&mut c, Mouse::Move(10, 0), (120, 110), now);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(1, true), (120, 110), now).0, vec![GuardEv::BallDrag { start, at: start, done: true }, GuardEv::Front(Press::Menu)]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), (120, 110), now).0, vec![]);
+    }
+
+    #[test]
+    fn a_hidden_ball_or_an_abandoned_short_press_never_opens_typing() {
+        let (mut c, stop) = ball();
+        let now = Instant::now();
+        let start = (110, 110);
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        stop.set_all(vec![]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), start, now).0, vec![]);
+        stop.set_all(vec![(Press::Ball, [100, 100, 240, 140])]);
+        real_mouse(&mut c, Mouse::Button(0, true), start, now);
+        real_mouse(&mut c, Mouse::Move(10, 0), (120, 110), now);
+        stop.set_all(vec![]);
+        assert_eq!(real_mouse(&mut c, Mouse::Move(1, 0), (121, 110), now).0, vec![GuardEv::BallDrag { start, at: start, done: true }]);
+        assert_eq!(real_mouse(&mut c, Mouse::Button(0, false), (121, 110), now).0, vec![]);
+    }
+
+    #[test]
+    fn drag_events_never_bump_the_executor_generation() {
+        for done in [false, true] {
+            assert!(!interrupts(&GuardEv::BallDrag { start: (110, 110), at: (150, 130), done }));
+        }
+        assert!(interrupts(&GuardEv::Front(Press::Ball)));
+        assert!(interrupts(&GuardEv::Halt) && interrupts(&GuardEv::Stop));
     }
 
     #[test]

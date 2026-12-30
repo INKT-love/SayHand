@@ -114,6 +114,101 @@ impl Lang {
 
 section!(App { language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7, relay_summaries: bool = false });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Anchor {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BallStyle {
+    #[default]
+    Default,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayMode {
+    #[default]
+    Always,
+    Active,
+    Never,
+}
+
+/// Offsets are in logical pixels, relative to the selected edge of the work area.
+/// A blank display follows the screen in use, as before.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ball {
+    pub anchor: Anchor,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub display: String,
+    pub scale: f32,
+    pub style: BallStyle,
+    pub icon: String,
+    pub tray: TrayMode,
+    pub status_file: bool,
+}
+
+impl Default for Ball {
+    fn default() -> Self {
+        Self {
+            anchor: Anchor::TopCenter,
+            offset_x: 0,
+            offset_y: 0,
+            display: String::new(),
+            scale: 1.,
+            style: BallStyle::Default,
+            icon: String::new(),
+            tray: TrayMode::Always,
+            status_file: false,
+        }
+    }
+}
+
+impl Ball {
+    pub fn check(&self) -> Result<(), String> {
+        if !(0.65..=1.5).contains(&self.scale) {
+            return Err("[ball] scale: 0.65–1.5".into());
+        }
+        if self.offset_x.unsigned_abs() > 32768 || self.offset_y.unsigned_abs() > 32768 {
+            return Err("[ball] offset_x, offset_y: -32768–32768".into());
+        }
+        if self.icon.len() > 4096 || self.display.len() > 128 || self.icon.chars().chain(self.display.chars()).any(char::is_control) {
+            return Err("[ball] icon / display: invalid path or monitor name".into());
+        }
+        Ok(())
+    }
+
+    /// Keep the rest of the file intact, including unrelated settings changed since a drag began.
+    pub fn updated(&self, source: &str) -> Result<String, String> {
+        self.check()?;
+        let mut text = source.to_owned();
+        let current: Config = toml::from_str(source).map_err(|_| "settings.toml")?;
+        let previous = Table::try_from(&current.ball).map_err(|e| e.to_string())?;
+        for (key, value) in Table::try_from(self).map_err(|e| e.to_string())? {
+            if previous.get(&key) != Some(&value) {
+                let line = if key == "scale" { format!("{:?}", self.scale) } else { value.to_string() };
+                text = with_line(&text, "ball", &key, &line)?;
+            }
+        }
+        let checked: Config = toml::from_str(&text).map_err(|_| "[ball]")?;
+        if checked.ball != *self {
+            return Err("[ball]".into());
+        }
+        Ok(text)
+    }
+}
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
@@ -432,6 +527,7 @@ section!(Log { dir: String = "logs".into(), text: bool = false, thoughts: bool =
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub app: App,
+    pub ball: Ball,
     #[serde(skip)]
     pub proxy: crate::proxy::Mode,
     pub memory: Memory,
@@ -828,6 +924,7 @@ impl Config {
 
     /// What can be read, but cannot work.
     fn check(&self) -> Result<(), String> {
+        self.ball.check()?;
         let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
         let section = format!("[provider.{}]", b.name);
         if let Some(n) = self.transcribe.keys().find(|n| Ear::named(n).is_none()) {
@@ -991,7 +1088,7 @@ fn entries(text: &str) -> Vec<Entry> {
 /// keys and devices, folders and the words the user wants to be written right are nobody else's business: of a text only that there is one is
 /// told, unless it stands in a line that everybody has.
 fn own_lines(text: &str) -> serde_json::Map<String, serde_json::Value> {
-    const THEIRS: [&str; 5] = ["url", "key_env", "microphone", "keywords", "dir"];
+    const THEIRS: [&str; 7] = ["url", "key_env", "microphone", "keywords", "dir", "icon", "display"];
     let delivered = entries(include_str!("../defaults/settings.toml"));
     let mut out = serde_json::Map::new();
     for e in entries(text).into_iter().filter(|e| e.on) {
@@ -1111,6 +1208,37 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ball_changes_keep_comments_and_sibling_sections() {
+        let base = "[app]\nlanguage = 'en'\n[ball]\nscale = 1.0   # keep this\n[model]\nquick = false\n";
+        let settings = Ball {
+            anchor: Anchor::BottomRight,
+            offset_x: -31,
+            offset_y: 15,
+            scale: 0.85,
+            display: r"\\.\DISPLAY2".into(),
+            style: BallStyle::Mono,
+            icon: r"icons\my #1.png".into(),
+            tray: TrayMode::Active,
+            status_file: true,
+        };
+        let saved = settings.updated(base).unwrap();
+        assert_eq!(read(&saved).unwrap().ball, settings);
+        assert!(saved.contains("# keep this") && saved.contains("language = 'en'") && saved.contains("quick = false"));
+        assert_eq!(settings.updated(&saved).unwrap(), saved);
+        assert!(!format!("{:?}", own_lines(&saved)).contains("my #1"));
+        assert_eq!(read(&settings.updated("[app]\nlanguage = 'zh'\n").unwrap()).unwrap().ball, settings);
+    }
+
+    #[test]
+    fn ball_defaults_and_bounds_are_checked_before_use() {
+        assert_eq!(read("").unwrap().ball, Ball::default());
+        assert_eq!(Config::delivered().ball, Ball::default());
+        for line in ["scale=nan", "scale=1.51", "scale=0.64", "offset_x=-2147483648", "offset_y=32769", "anchor='anywhere'", "tray='bad'", "style='unknown'"] {
+            assert!(read(&format!("[ball]\n{line}")).is_err(), "{line}");
+        }
+    }
 
     fn read(text: &str) -> Result<Config, String> {
         Config::parse(text, None)?.settle(None)

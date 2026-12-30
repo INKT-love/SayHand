@@ -11,7 +11,7 @@
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;overflow:hidden;background:var(--bg)}
 body{font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;font-size:15px;line-height:1.6;color:var(--ink);user-select:none;cursor:default}
-button,input,textarea{font:inherit;color:inherit}
+button,input,textarea,select{font:inherit;color:inherit}
 button{border:0;background:none;padding:0;text-align:left;cursor:default}
 :focus{outline:none}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
@@ -142,6 +142,18 @@ input::-ms-reveal{display:none}
 .form{margin-top:18px;display:grid;gap:10px;flex:none}
 .form .field{margin:0;padding-left:16px}
 .form label{width:66px;flex:none;color:var(--sub);font-size:14px}
+.home-foot{gap:12px;flex-wrap:wrap}
+.ball-form{flex:1;min-height:0;overflow-y:auto;margin:14px -2px 0;padding:0 2px 8px;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
+.ball-form .form{margin:0;gap:9px}
+.ball-form .field{height:48px;padding-right:12px}
+.ball-form label{width:88px}
+.ball-form select{flex:1;min-width:0;height:40px;border:0;background:transparent}
+.ball-form .pair{margin:0}
+.ball-form .pair label{width:26px}
+.ball-form .note1{margin:8px 0 0;font-size:13px}
+.ball-form .offset-note{margin:0;font-size:12px}
+.ball-feedback{min-height:22px;margin:9px 0 6px;font-size:13px;color:var(--sub);flex:none}
+.ball-feedback.no{color:var(--bad)}
 .form .field.off{box-shadow:0 0 0 1.5px var(--bad)}
 /* the models there are, below the line for the name */
 .form .field{position:relative}
@@ -305,6 +317,18 @@ Object.assign(WORDS.en, {
   speechFailure: "Speech is paused", listenAgain: "Listen again (no resend)", resumeSaved: "Resume previous task", clearSaved: "Cancel saved tasks", clearSavedSure: "Cancel all saved tasks?", savedCount: (n) => n + " saved tasks", waitingSpeech: "Paused; waiting for new speech",
   userPaused: "Listening paused by you", settingsPending: "Settings saved; they will apply after the current task.", localInUse: "Local speech is active for this launch. Your saved cloud configuration is unchanged.", localSpeech: "Local speech", localSession: "This launch only; cloud settings are saved", resumeTitle: "To resume: ", currentTitle: "Current task: ", smartRule: "Only explicit requests such as “do this first” insert a task. Ordinary additions continue the current task.", operationTimeout: "Timed out; the result is unconfirmed. No automatic retry was sent. Check before trying again.", saving: "Saving…",
   branchA: "A Continuous execution", branchB: "B Smart interruptions", formProtocol: "File upload (OpenAI / DeepSeek ASR)", messageProtocol: "Audio message", askedProtocol: "Multimodal transcription", lineProtocol: "Realtime transcription", aliLineProtocol: "Alibaba realtime",
+});
+Object.assign(WORDS.zh, {
+  ballTray: "悬浮球与托盘", ballAnchor: "停靠位置", ballTopLeft: "左上", ballTopCenter: "顶部居中", ballTopRight: "右上", ballBottomLeft: "左下", ballBottomCenter: "底部居中", ballBottomRight: "右下",
+  ballOffsets: "偏移使用 100% 缩放下的像素，向右和向下为正。", ballScale: "小球缩放", ballStyle: "图标风格", ballDefault: "默认", ballMono: "单色", ballIcon: "自定义图标", ballIconHint: "PNG 路径，留空使用内建图标", ballIconNote: "支持相对设置文件的路径或本机绝对路径（PNG）。",
+  ballTrayMode: "托盘图标", ballAlways: "始终显示", ballActive: "仅活动时显示", ballNever: "从不显示", ballFollow: "屏幕：跟随当前屏幕", ballRemembered: "屏幕：使用已记住的屏幕", ballReset: "重置位置", ballResetNote: "重置后回到顶部居中，并恢复跟随当前屏幕。", ballRecover: "找不到小球时，再次启动 SayHand 会显示小球并打开设置。",
+  ballInvalid: "偏移须为 −32768 到 32768 的整数，缩放为 65% 到 150% 的整数；图标须为空或 PNG 本机路径。", ballSaving: "正在保存…", ballSaved: "已保存", ballResetDone: "位置已重置", ballSaveFailed: "无法保存，请检查后重试。",
+});
+Object.assign(WORDS.en, {
+  ballTray: "Ball & tray", ballAnchor: "Anchor", ballTopLeft: "Top left", ballTopCenter: "Top center", ballTopRight: "Top right", ballBottomLeft: "Bottom left", ballBottomCenter: "Bottom center", ballBottomRight: "Bottom right",
+  ballOffsets: "Offsets use pixels at 100% scaling. Right and down are positive.", ballScale: "Ball scale", ballStyle: "Icon style", ballDefault: "Default", ballMono: "Monochrome", ballIcon: "Custom icon", ballIconHint: "PNG path; leave blank for built-in", ballIconNote: "Use a local PNG path, absolute or relative to the settings file.",
+  ballTrayMode: "Tray icon", ballAlways: "Always show", ballActive: "Only when active", ballNever: "Never show", ballFollow: "Display: follow the current display", ballRemembered: "Display: use the remembered display", ballReset: "Reset position", ballResetNote: "Reset returns to top center and follows the current display.", ballRecover: "If you cannot find the ball, start SayHand again to show it and open settings.",
+  ballInvalid: "Offsets must be integers from −32768 to 32768; scale must be an integer from 65% to 150%. Use a local PNG path or leave it blank.", ballSaving: "Saving…", ballSaved: "Saved", ballResetDone: "Position reset", ballSaveFailed: "Could not save. Check the options and try again.",
 });
 const line = (d, color, w = 18, more = "") => `<svg aria-hidden="true" ${more} width="${w}" height="${w}" viewBox="0 0 18 18" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
 const ICON = {
@@ -850,7 +874,96 @@ function updateSpeechStatus() {
     if (detail) detail.textContent = small("hear") || "\u00a0";
   }
 }
+// A draft keeps only fields the user changed. Background drag updates may
+// refresh everything else without replacing the inputs or losing the draft.
+let ballDraft = null, ballRequest = 0;
+const BALL_FIELDS = ["anchor", "offset_x", "offset_y", "scale", "style", "icon", "tray"];
+function openBall() {
+  ballDraft = { changes: {}, pending: 0, action: "", note: "", error: "" };
+  move({ page: "ball" });
+}
+const ballValue = (key) => key in ballDraft.changes ? ballDraft.changes[key] : key === "scale" ? Math.round((state.ball?.scale ?? 1) * 100) : state.ball?.[key] ?? (key.startsWith("offset_") ? 0 : "");
+function ballPatch() {
+  const patch = {};
+  for (const [key, value] of Object.entries(ballDraft.changes)) {
+    if (["offset_x", "offset_y", "scale"].includes(key)) {
+      const raw = String(value).trim(), number = Number(raw);
+      if (!/^[+-]?\d+$/.test(raw) || !Number.isSafeInteger(number)) return null;
+      if (key === "scale" ? number < 65 || number > 150 : number < -32768 || number > 32768) return null;
+      patch[key] = key === "scale" ? number / 100 : number;
+    } else {
+      const text = String(value).trim();
+      if (key === "icon" && (text.length > 4096 || /[\u0000-\u001f\u007f]/.test(text) || text.includes("://") || text.startsWith("\\\\") || text.startsWith("//") || (text && !/\.png$/i.test(text)))) return null;
+      patch[key] = text;
+    }
+  }
+  return patch;
+}
+function ballChanged(key, value) {
+  ballDraft.changes[key] = value;
+  const original = key === "scale" ? Math.round((state.ball?.scale ?? 1) * 100) : state.ball?.[key] ?? (key.startsWith("offset_") ? 0 : "");
+  if (String(value) === String(original)) delete ballDraft.changes[key];
+  ballDraft.error = ballDraft.note = "";
+  updateBallForm();
+}
+function updateBallForm() {
+  if (view.page !== "ball" || !ballDraft) return;
+  const patch = ballPatch(), busy = !!ballDraft.pending;
+  for (const key of BALL_FIELDS) {
+    const input = document.getElementById("ball-" + key);
+    if (!input) continue;
+    input.disabled = busy;
+    if (!(key in ballDraft.changes) && input !== document.activeElement) input.value = ballValue(key);
+  }
+  const display = document.getElementById("ball-display");
+  if (display) display.textContent = w(state.ball?.remembered ? "ballRemembered" : "ballFollow");
+  const reset = document.getElementById("ball-reset"), save = document.getElementById("ball-save"), note = document.getElementById("ball-feedback");
+  if (reset) reset.disabled = busy;
+  if (save) save.disabled = busy || !patch || !Object.keys(patch).length;
+  if (note) {
+    note.textContent = busy ? w("ballSaving") : ballDraft.error || (!patch ? w("ballInvalid") : ballDraft.note);
+    note.classList.toggle("no", !!ballDraft.error || !patch);
+  }
+}
+function sendBall(reset = false) {
+  const changes = ballPatch();
+  if (ballDraft.pending || (!reset && (!changes || !Object.keys(changes).length))) return;
+  ballDraft.pending = ++ballRequest;
+  ballDraft.action = reset ? "reset" : "save";
+  updateBallForm();
+  tell(reset ? "ball-reset" : "ball-set", { request_id: ballDraft.pending, ...(reset ? {} : { changes }) });
+}
+function ballPage() {
+  if (!ballDraft) ballDraft = { changes: {}, pending: 0, action: "", note: "", error: "" };
+  const select = (key, name, choices) => {
+    const input = el("select", { id: "ball-" + key, onchange: (e) => ballChanged(key, e.target.value) }, choices.map(([value, title]) => el("option", { value }, w(title))));
+    input.value = ballValue(key);
+    return el("div", { class: "field" }, el("label", { for: input.id }, w(name)), input);
+  };
+  const number = (key, name, min, max) => el("div", { class: "field" }, el("label", { for: "ball-" + key }, name), el("input", { id: "ball-" + key, type: "number", value: ballValue(key), min, max, step: 1, inputmode: "numeric", oninput: (e) => ballChanged(key, e.target.value) }));
+  return [
+    el("h1", {}, w("ballTray")),
+    el("div", { class: "ball-form", id: "ball-form" },
+      el("div", { class: "form" },
+        select("anchor", "ballAnchor", [["top_left", "ballTopLeft"], ["top_center", "ballTopCenter"], ["top_right", "ballTopRight"], ["bottom_left", "ballBottomLeft"], ["bottom_center", "ballBottomCenter"], ["bottom_right", "ballBottomRight"]]),
+        el("div", { class: "pair" }, number("offset_x", "X", -32768, 32768), number("offset_y", "Y", -32768, 32768)),
+        el("p", { class: "note1 offset-note" }, w("ballOffsets")),
+        number("scale", w("ballScale") + " (%)", 65, 150),
+        select("style", "ballStyle", [["default", "ballDefault"], ["mono", "ballMono"]]),
+        el("div", { class: "field" }, el("label", { for: "ball-icon" }, w("ballIcon")), el("input", { id: "ball-icon", value: ballValue("icon"), placeholder: w("ballIconHint"), spellcheck: "false", oninput: (e) => ballChanged("icon", e.target.value) })),
+        el("p", { class: "note1 offset-note" }, w("ballIconNote")),
+        select("tray", "ballTrayMode", [["always", "ballAlways"], ["active", "ballActive"], ["never", "ballNever"]])),
+      el("p", { class: "note1", id: "ball-display" }, w(state.ball?.remembered ? "ballRemembered" : "ballFollow")),
+      text(w("ballReset"), () => sendBall(true), { id: "ball-reset" }),
+      el("p", { class: "note1" }, w("ballResetNote")),
+      el("p", { class: "note1", id: "ball-recovery" }, w("ballRecover"))),
+    el("p", { class: "ball-feedback", id: "ball-feedback", role: "status", "aria-live": "polite" }),
+    go(w("save"), () => sendBall(), { id: "ball-save", disabled: true }),
+  ];
+}
+
 const PAGES = {
+  ball: ballPage,
   hello: () => [
     space(330),
     el("h1", { class: "center" }, "SayHand"),
@@ -911,7 +1024,7 @@ const PAGES = {
         speaks(choice(ways())), speaks(hotkey()), speaks(micRow()), state.rows.filter((r) => r.id === "pointer").map((r) => choice(r)),
         state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
         el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
-      el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
+      el("div", { class: "foot home-foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), text(w("ballTray"), openBall, { id: "ball-options" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
       micList(),
     ];
   },
@@ -1058,7 +1171,7 @@ const PAGES = {
   },
 };
 
-const BACK = { first: () => "hello", hearing: () => (view.setup ? "hello" : "home"), mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => (state.hear ? "talk" : "hearing"), model: () => "home", prefs: () => "home", pref: () => "prefs", key: () => view.from, custom: () => view.from, service: () => view.up, login: () => view.from };
+const BACK = { first: () => "hello", hearing: () => (view.setup ? "hello" : "home"), mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => (state.hear ? "talk" : "hearing"), model: () => "home", ball: () => "home", prefs: () => "home", pref: () => "prefs", key: () => view.from, custom: () => view.from, service: () => view.up, login: () => view.from };
 const SKIP = { first: "mic", mic: "talk", talk: "ready" };
 
 // The first start is over: the ball goes to its place at the top of the screen, and the program takes over from there.
@@ -1143,6 +1256,7 @@ function draw(other) {
   page.dataset.page = view.page;
   const back = BACK[view.page]?.(), skip = view.setup && SKIP[view.page];
   page.replaceChildren(el("header", {}, back ? el("button", { class: "ico", "aria-label": w("back"), id: "back", onclick: () => move({ page: back }) }, icon("back")) : el("span"), skip && text(w("skip"), () => move({ page: skip }), { id: "skip" })), ...PAGES[view.page]().flat().filter(Boolean));
+  if (view.page === "ball") updateBallForm();
   document.querySelectorAll(".tip").forEach(place);
   const [size, y] = BALL[view.page] || [0, 40];
   ball.style.transform = `translateY(${y - 100}px) scale(${(size || 60) / 200})`;
@@ -1244,9 +1358,11 @@ const SAYS = {
   state(m) {
     const start = !state;
     learn(m.state);
+    if (start && state.page === "ball") return openBall();
     if (start && state.page === "speak" && any()) return move({ page: "home", pick: true });
     if (start && (state.page === "work" || state.page === "hear") && any()) return open(state.page);
     if (start) return move(state.first ? { page: "hello", setup: true } : { page: any() ? "home" : "first", setup: !any() });
+    if (view.page === "ball") return updateBallForm();
     // it was deleted: back to the others, and without any others to whoever has taken over
     if (view.page === "service" && view.id && !state.services.some((x) => x.id === view.id) && (view.setup || any())) return move({ page: view.up, tab: state.services.length ? "custom" : tabOf(view.side) });
     // whoever is typing is not disturbed: the page is drawn anew with the next thing they press
@@ -1255,6 +1371,20 @@ const SAYS = {
     if (!any() && !["key", "custom", "login"].includes(view.page)) return move({ page: "first", setup: true });
     (typing || serviceDraftOpen()) || draw();
     updateSpeechStatus();
+  },
+  "ball-saved"(m) {
+    if (view.page === "ball" && (!ballDraft || ballDraft.pending !== m.request_id)) return;
+    if (m.ball) state.ball = m.ball;
+    if (view.page !== "ball" || !ballDraft || ballDraft.pending !== m.request_id) return;
+    ballDraft.pending = 0;
+    if (m.ok) {
+      if (ballDraft.action === "reset") {
+        for (const key of ["anchor", "offset_x", "offset_y"]) delete ballDraft.changes[key];
+      } else ballDraft.changes = {};
+      ballDraft.note = w(ballDraft.action === "reset" ? "ballResetDone" : "ballSaved");
+      ballDraft.error = "";
+    } else ballDraft.error = m.why || w("ballSaveFailed");
+    updateBallForm();
   },
   // m.side: what the account was connected for
   connected(m) {
@@ -1300,7 +1430,7 @@ const SAYS = {
   },
   level: (m) => state && level(m.v),
   // the window was open already, and something wants to show this page
-  go: (m) => state && !view.setup && move(m.page === "speak" ? { page: "home", pick: true } : { page: "model", side: m.page === "hear" ? "hear" : "work", tab: tabOf(m.page === "hear" ? "hear" : "work") }),
+  go: (m) => state && !view.setup && (m.page === "ball" ? openBall() : move(m.page === "speak" ? { page: "home", pick: true } : { page: "model", side: m.page === "hear" ? "hear" : "work", tab: tabOf(m.page === "hear" ? "hear" : "work") })),
   // key: what was pressed, name: how it is shown; without them it was a key that cannot be used. stop: the user wants none
   key(m) {
     if (!view.grab) return;

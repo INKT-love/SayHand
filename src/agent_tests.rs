@@ -2371,8 +2371,11 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
     // one question at a time, or the answers would be handed out twice
     r.a.task.silence_looks = SILENCE_LOOKS;
     let (t0, mut asked, mut took) = (Instant::now(), 0, None);
-    // a little longer, for the end of the last answer
-    while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200)) && t0.elapsed() < Duration::from_secs(30) {
+    // The hand reports the final Enter after the keypad shows success. Its
+    // follow-up screenshot can arrive on either side of the old 200 ms cutoff.
+    // Check it separately from the requests needed to execute the nine steps.
+    let mut after = 0;
+    while took.is_none_or(|t: Duration| t0.elapsed() < t + ms(200) || per_answer > 1 && after == 0) && t0.elapsed() < Duration::from_secs(30) {
         while let Ok(e) = r._ev.try_recv() {
             if matches!(e, Ev::Executed(_) | Ev::Model(..)) {
                 r.a.on(e);
@@ -2381,7 +2384,13 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         while let Ok(q) = questions.try_recv() {
             assert_eq!(q["parallel_tool_calls"], true);
             assert_eq!(q["type"] == "response.create", session);
-            asked += 1;
+            if per_answer > 1 && sim.state() == "k_ok" {
+                let check = &r.a.flights[&r.flight()];
+                assert_eq!((check.why, check.known.steps), ("next step", 9));
+                after += 1;
+            } else {
+                asked += 1;
+            }
         }
         if sim.state() == "k_ok" {
             took.get_or_insert(t0.elapsed());
@@ -2392,6 +2401,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
     }
     assert_eq!(sim.state(), "k_ok", "{}\n{}", r.log(), r.written());
     if per_answer > 1 {
+        assert_eq!(after, 1, "one check of the completed keypad, never an extra request in the row");
         assert_eq!(r.a.rows, vec![per_answer; 9 / per_answer], "the count of steps is what the model sent");
     }
     (took.expect("it got there").as_secs_f64(), asked)

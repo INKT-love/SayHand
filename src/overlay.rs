@@ -74,9 +74,9 @@ impl StopButton {
         *self.0.lock().unwrap() = all;
     }
 
-    /// Where what they are on ends.
-    pub fn bottom(&self) -> Option<i32> {
-        self.0.lock().unwrap().iter().map(|b| b.1[3]).max()
+    /// A menu opened from the ball must not cover any of its buttons.
+    pub fn bounds(&self) -> Option<[i32; 4]> {
+        self.0.lock().unwrap().iter().map(|b| b.1).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     }
 
     pub fn at(&self, x: i32, y: i32) -> Option<Press> {
