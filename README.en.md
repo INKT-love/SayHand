@@ -13,7 +13,7 @@ Operate a Windows PC by voice. You say what you want; a model looks at screensho
 - **It starts before you have finished.** As soon as it has heard enough, it opens the program or begins the search, and corrects itself if the rest of the sentence does not fit.
 - **It does not take your mouse.** It has a pointer of its own and borrows the system pointer only for the moment of a click. Click or press a key and it stops; once you keep still it looks at the screen again and goes on.
 - **It works with any program.** It only sees screenshots and only sends mouse and keyboard input. No browser extension, no accessibility API.
-- **No window in your way.** There is only a small ball at the top of the screen. While it works, the name of the task and a stop button appear beside it.
+- **No window in your way.** The ball sits at the top centre of the screen by default. While it works, the name of the task and a stop button appear beside it.
 
 Written in Rust. Works with OpenAI (an API key or a ChatGPT plan), DeepSeek, and custom APIs compatible with those of OpenAI or Anthropic.
 
@@ -66,13 +66,14 @@ The pictures of the ball show the Chinese interface; yours uses the language you
 
 | The ball | State |
 |:---:|---|
-| <img src="docs/images/ball-idle.png" width="50" alt="Only the ball"> | Idle. Click to type, right-click for the settings |
+| <img src="docs/images/ball-idle.png" width="50" alt="Only the ball"> | Idle. Click to type, right-click for the menu and settings |
 | <img src="docs/images/ball-listening.png" width="170" alt="Listening"> | Listening |
 | <img src="docs/images/ball-working.png" width="170" alt="Working"> | Working, with the name of the task if it has one. The square stops it |
 | <img src="docs/images/ball-confirm.png" width="283" alt="Empty the recycle bin? Cancel, confirm"> | Waiting for your decision before sending, deleting or paying, here about the recycle bin. Click a button, or say "confirm" or "no" |
 
 | To | Do this |
 |---|---|
+| Move the ball | Drag the ball to a new position. SayHand remembers the position and display. Right-click and choose “Reset position” to return to the top centre |
 | Talk | Hold `F8`, or another key such as the right `Ctrl`, a side button of the mouse or `Ctrl+Alt`. "Just talk" needs no key |
 | Stop | Press `Esc` twice, click the stop button, or say "stop" (while holding the key, if you talk that way) |
 | Pause, resume | `Ctrl+Alt+Shift+F9` |
@@ -111,7 +112,6 @@ If that does not help, open an [issue](https://github.com/Lenfaa/SayHand/issues)
 - The look before a click covers only the area around the target. It cannot rule out wrong clicks.
 - With "Just talk", what other people say can be taken for a command. When GPT does the listening or DeepSeek the actions, it is first decided whether the assistant was meant, which goes wrong only now and then; in any other combination everything heard counts. If people talk near you, use "Hold to talk".
 - If a program is already open in the background, it sometimes opens another one instead of switching to it.
-- The ball stays at the top centre of the screen and cannot be moved.
 - Looking back suits small messages on a still screen. If the background keeps moving, such as a live wallpaper, a window that has just closed may be found only in part or not at all, and the model may be told wrongly that nothing appeared. In very large windows, small text may be unreadable.
 - It sees one display at a time; it can switch.
 - On a 4K display at 100% scaling, small text is hard to read for GPT.
