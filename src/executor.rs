@@ -537,6 +537,7 @@ impl Executor {
 
     /// Press a button where the real pointer is now, and keep it down.
     fn grab(&mut self, gen_: u64, b: Button) -> Result<(), Kind> {
+        self.live(gen_)?;
         self.grip.home = self.lease.home().unwrap_or_default();
         self.last_press = Instant::now();
         self.tip.press();
@@ -604,7 +605,7 @@ impl Executor {
             "mouse_left" => self.hold_button(gen_, Button::Left),
             "mouse_right" => self.hold_button(gen_, Button::Right),
             "mouse_middle" => self.hold_button(gen_, Button::Middle),
-            keys => return self.hold_keys(keys),
+            keys => return self.hold_keys(gen_, keys),
         };
         if r.is_err() && self.grip.button.is_none() {
             self.give_back();
@@ -629,11 +630,12 @@ impl Executor {
         self.grab(gen_, b)
     }
 
-    fn hold_keys(&mut self, keys: &str) -> Result<(), Kind> {
+    fn hold_keys(&mut self, gen_: u64, keys: &str) -> Result<(), Kind> {
         let c = Combo::parse(keys).map_err(|_| Kind::Failed(BAD_KEY))?;
         let new: Vec<u16> = c.keys.into_iter().filter(|k| !self.grip.keys.contains(k)).collect();
         self.allowed(&new)?;
         for k in new {
+            self.live(gen_)?;
             // before the key goes down, so that nothing of the user's gets in between
             self.lease.hold_keys(!self.practice);
             self.last_press = Instant::now();
@@ -659,8 +661,33 @@ impl Executor {
 
     // ---- one step ----
 
-    fn live(&self, gen_: u64) -> Result<(), Kind> {
-        if self.generation.load(Ordering::Relaxed) == gen_ { Ok(()) } else { Err(Kind::Aborted { typed: 0 }) }
+    fn live(&mut self, gen_: u64) -> Result<bool, Kind> {
+        // The hook publishes a short click's generation before clearing this
+        // flag. Read the flag first so a completed click cannot look like a drag.
+        let pressed = self.lease.ball_pressed();
+        if self.generation.load(Ordering::Relaxed) != gen_ { return Err(Kind::Aborted { typed: 0 }); }
+        if !pressed { return Ok(false); }
+        // Do not keep a model's held key/button down during a long ball press.
+        // The existing failure path releases it and asks the model to look again.
+        if self.grip.holds() { return Err(Kind::Failed(TAKEN_BACK)); }
+        let borrowed = self.lease.home().is_some();
+        self.free();
+        self.give_back();
+        let (before, front) = (self.store.latest(), self.body.foreground());
+        while self.lease.ball_pressed() {
+            if self.generation.load(Ordering::Relaxed) != gen_ { return Err(Kind::Aborted { typed: 0 }); }
+            nap(2);
+        }
+        if self.generation.load(Ordering::Relaxed) != gen_ { return Err(Kind::Aborted { typed: 0 }); }
+        // A scroll/click already inside borrow() cannot resume at the hand to
+        // which the pointer was returned. Its row must be planned again.
+        if borrowed { return Err(Kind::Failed(TAKEN_BACK)); }
+        if self.body.foreground() != front || self.body.out_of_reach() { return Err(Kind::Stale(OTHER_WINDOW)); }
+        if let (Some(before), Some(now)) = (before, self.store.latest()) {
+            if !now.same_place(&before) { return Err(Kind::Stale(OTHER_DISPLAY)); }
+            if before.at != now.at && self.store.differs(&before, &now, before.at) { return Err(Kind::Stale(TARGET_CHANGED)); }
+        }
+        Ok(true)
     }
 
     fn sent(ok: bool) -> Result<(), Kind> {
@@ -805,9 +832,9 @@ impl Executor {
     /// With `park` it stays there until the user moves the mouse or the next step begins.
     fn borrow(&mut self, gen_: u64, to: Point, basis: &Basis, park: bool, f: impl FnOnce(&mut Self) -> Result<(), Kind>) -> Result<(), Kind> {
         self.wait_for_mouse(gen_)?;
+        self.live(gen_)?;
         // the last look at the target, just before anything there can react to the pointer
         self.check(basis, Some(to))?;
-        self.live(gen_)?;
         if self.practice {
             return f(self);
         }
@@ -1021,7 +1048,7 @@ impl Executor {
         started.get_or_insert_with(Instant::now);
         self.last_press = Instant::now();
         match a {
-            Action::Hotkey { keys } => self.hotkey(keys)?,
+            Action::Hotkey { keys } => self.hotkey(gen_, keys)?,
             Action::Type { text } => self.type_text(gen_, text)?,
             Action::Hold { keys } => {
                 if let (Some(b), Some(at), None) = (basis.filter(|_| a.grabs()), self.tip.last(), self.grip.button) {
@@ -1043,7 +1070,8 @@ impl Executor {
         Ok(())
     }
 
-    fn click(&mut self, b: Button) -> Result<(), Kind> {
+    fn click(&mut self, gen_: u64, b: Button) -> Result<(), Kind> {
+        self.live(gen_)?;
         self.last_press = Instant::now();
         self.tip.press();
         Self::sent(self.body.button(b, true))?;
@@ -1055,15 +1083,15 @@ impl Executor {
     fn pointer_step(&mut self, gen_: u64, a: &Action) -> Result<(), Kind> {
         self.last_press = Instant::now();
         match a {
-            Action::Click { .. } => self.click(Button::Left)?,
+            Action::Click { .. } => self.click(gen_, Button::Left)?,
             Action::RightClick { .. } => {
-                self.click(Button::Right)?;
+                self.click(gen_, Button::Right)?;
                 nap(STAY_MENU - STAY);
             }
             Action::DoubleClick { .. } => {
-                self.click(Button::Left)?;
+                self.click(gen_, Button::Left)?;
                 nap(HOLD);
-                self.click(Button::Left)?;
+                self.click(gen_, Button::Left)?;
             }
             Action::Drag { to, .. } => self.drag(gen_, *to)?,
             Action::Scroll { down, notches, .. } => {
@@ -1083,12 +1111,17 @@ impl Executor {
         Ok(())
     }
 
-    fn hotkey(&mut self, keys: &str) -> Result<(), Kind> {
+    fn hotkey(&mut self, gen_: u64, keys: &str) -> Result<(), Kind> {
         let c = Combo::parse(keys).map_err(|_| Kind::Failed(BAD_KEY))?;
         // what is held already stays as it is
         let keys: Vec<u16> = c.keys.into_iter().filter(|k| !self.grip.keys.contains(k)).collect();
         self.allowed(&keys)?;
-        for &k in &keys {
+        for (i, &k) in keys.iter().enumerate() {
+            if self.live(gen_)? && i != 0 {
+                // live() released transient keys before waiting. Never send
+                // the tail of Ctrl+A as an unmodified A after that wait.
+                return Err(Kind::Failed(TAKEN_BACK));
+            }
             self.last_press = Instant::now();
             Self::sent(self.body.key(k, true))?;
             nap(KEY / 3);
@@ -1131,6 +1164,8 @@ mod tests {
         fg: AtomicU64,
         refuse: AtomicBool,
         start: AtomicBool,
+        foreground_reads: AtomicU64,
+        on_unicode: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// An administrator window is in front and covers x < `admin_right`.
         admin: AtomicBool,
         admin_right: std::sync::atomic::AtomicI32,
@@ -1175,13 +1210,17 @@ mod tests {
             self.log(format!("key {vk:#x} {down}"))
         }
         fn unicode(&mut self, u: u16) -> bool {
-            self.log(format!("u{u:x}"))
+            let done = self.log(format!("u{u:x}"));
+            if let Some(f) = self.s.on_unicode.lock().unwrap().take() { f(); }
+            done
         }
         fn wheel(&mut self, d: i32) -> bool {
             self.log(format!("wheel {d}"))
         }
         fn foreground(&self) -> u64 {
-            self.s.fg.load(Ordering::Relaxed)
+            let front = self.s.fg.load(Ordering::Relaxed);
+            self.s.foreground_reads.fetch_add(1, Ordering::Release);
+            front
         }
         fn start_menu_open(&self) -> bool {
             self.s.start.load(Ordering::Relaxed)
@@ -1350,6 +1389,132 @@ mod tests {
         fn events(&self) -> Vec<String> {
             std::mem::take(&mut self.s.events.lock().unwrap())
         }
+    }
+
+    struct BallPress(Arc<Lease>);
+
+    impl Drop for BallPress {
+        fn drop(&mut self) { self.0.ball_press(false); }
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(Instant::now() < until, "the fake executor did not reach the expected boundary");
+            nap(1);
+        }
+    }
+
+    #[test]
+    fn a_ball_press_blocks_the_first_input_and_a_drag_release_resumes_the_same_generation() {
+        let r = rig(Speed::Fast);
+        let guard = BallPress(r.lease.clone());
+        r.lease.ball_press(true);
+        r.job(Action::Type { text: "abc".into() });
+        wait_until(|| r.s.foreground_reads.load(Ordering::Acquire) != 0);
+        assert!(r.s.events.lock().unwrap().is_empty());
+        assert!(r.rx.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(guard);
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, FINE);
+        assert_eq!(r.events(), ["u61", "u62", "u63"]);
+        assert_eq!(r.gen_.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pressing_the_ball_in_the_middle_of_typing_holds_the_next_letter_without_losing_it() {
+        let r = rig(Speed::Fast);
+        let guard = BallPress(r.lease.clone());
+        let lease = r.lease.clone();
+        let (tx, rx) = channel();
+        *r.s.on_unicode.lock().unwrap() = Some(Box::new(move || { lease.ball_press(true); tx.send(()).unwrap(); }));
+        r.job(Action::Type { text: "abc".into() });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(r.rx.recv_timeout(Duration::from_millis(30)).is_err());
+        assert_eq!(*r.s.events.lock().unwrap(), ["u61"]);
+        drop(guard);
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, FINE);
+        assert_eq!(r.events(), ["u61", "u62", "u63"]);
+    }
+
+    #[test]
+    fn a_click_or_stop_generation_change_exits_the_ball_wait_with_the_typed_prefix_count() {
+        let r = rig(Speed::Fast);
+        let _guard = BallPress(r.lease.clone());
+        let lease = r.lease.clone();
+        let (tx, rx) = channel();
+        *r.s.on_unicode.lock().unwrap() = Some(Box::new(move || { lease.ball_press(true); tx.send(()).unwrap(); }));
+        r.job(Action::Type { text: "abc".into() });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        r.gen_.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Aborted { typed: 1 });
+        assert_eq!(r.events(), ["u61"]);
+    }
+
+    #[test]
+    fn input_after_a_ball_wait_checks_the_foreground_and_latest_picture_again() {
+        for changed_focus in [false, true] {
+            let r = rig(Speed::Fast);
+            let guard = BallPress(r.lease.clone());
+            r.lease.ball_press(true);
+            r.job(Action::Type { text: "must not type".into() });
+            wait_until(|| r.s.foreground_reads.load(Ordering::Acquire) != 0);
+            if changed_focus { r.s.fg.store(7, Ordering::Relaxed); }
+            else { r.store.push(flat(800, 600, 0)); }
+            drop(guard);
+            assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Stale(if changed_focus { OTHER_WINDOW } else { TARGET_CHANGED }));
+            assert!(r.events().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_ball_press_returns_a_borrowed_pointer_and_never_sends_the_second_click_at_the_hand() {
+        let r = rig(Speed::Fast);
+        let guard = BallPress(r.lease.clone());
+        let lease = r.lease.clone();
+        let (tx, rx) = channel();
+        *r.s.meanwhile.lock().unwrap() = Some(Box::new(move || { lease.ball_press(true); tx.send(()).unwrap(); }));
+        r.job(Action::DoubleClick { x: 400, y: 300 });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        wait_until(|| r.lease.home().is_none());
+        assert!(r.rx.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(guard);
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Failed(TAKEN_BACK));
+        let events = r.events();
+        assert_eq!(events.iter().filter(|e| e.as_str() == "Left down").count(), 1);
+        assert_eq!(events.iter().filter(|e| e.as_str() == "Left up").count(), 1);
+        assert_eq!(events.last().map(String::as_str), Some("to 30,40"));
+    }
+
+    #[test]
+    fn a_long_ball_press_does_not_keep_the_models_key_held() {
+        let r = rig(Speed::Fast);
+        assert_eq!(r.go(hold("ctrl")), FINE);
+        r.events();
+        let guard = BallPress(r.lease.clone());
+        r.lease.ball_press(true);
+        let out = r.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(out.step, 0);
+        assert!(matches!(out.kind, Kind::Failed(_)));
+        assert!(!r.lease.keys_held());
+        assert!(r.events().iter().any(|e| e == "key 0x11 false"));
+        drop(guard);
+        assert_eq!(r.go(Action::Type { text: "ok".into() }), FINE);
+        assert_eq!(r.gen_.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_ball_press_during_a_model_drag_releases_its_button_without_waiting_for_mouse_up() {
+        let r = rig(Speed::Fast);
+        let _guard = BallPress(r.lease.clone());
+        let lease = r.lease.clone();
+        *r.s.meanwhile.lock().unwrap() = Some(Box::new(move || lease.ball_press(true)));
+        r.job(Action::Drag { x: 400, y: 300, to: (500, 400) });
+        assert_eq!(r.rx.recv_timeout(Duration::from_secs(2)).unwrap().kind, Kind::Failed(TAKEN_BACK));
+        assert!(r.lease.ball_pressed());
+        assert!(r.lease.home().is_none());
+        let events = r.events();
+        assert!(events.iter().any(|e| e == "Left down") && events.iter().any(|e| e == "Left up"));
+        assert!(!events.iter().any(|e| e == "to 500,400"));
     }
 
     #[test]
