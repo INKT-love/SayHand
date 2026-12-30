@@ -4,7 +4,7 @@
 use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
 use crate::ball::{Ball, Engine, Wish};
-use crate::config::Config;
+use crate::config::{Ball as BallOptions, Config, TrayMode};
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
 use crate::overlay::{Press, StopButton};
@@ -47,6 +47,10 @@ pub enum Heard {
 /// Whether the user has switched the listening off. It outlives the work, which knows more about it, but may be gone before it can say so.
 #[derive(Default)]
 struct Switch(AtomicBool);
+
+fn active(face: &Face) -> bool {
+    face.question.is_some() || face.lost || face.hears || face.mic || face.bar.as_ref().is_some_and(|b| b.stop || b.moves)
+}
 
 impl Switch {
     /// Pressed just now, before anything has come of it.
@@ -92,6 +96,7 @@ pub struct App {
     off: Switch,
     heard: Mutex<Heard>,
     tray: AtomicIsize,
+    appearance: Mutex<BallOptions>,
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -148,6 +153,53 @@ impl App {
         f.question.is_some() || f.bar.as_ref().is_some_and(|b| b.stop)
     }
 
+    pub fn tray_mode(&self) -> TrayMode {
+        self.appearance.lock().unwrap().tray
+    }
+
+    pub fn tray_active(&self) -> bool {
+        active(&self.face.lock().unwrap())
+    }
+
+    pub fn display_changed(&self) {
+        self.ball.displays_changed();
+    }
+
+    pub fn ball_options(&self) -> BallOptions {
+        self.appearance.lock().unwrap().clone()
+    }
+
+    fn configure_ball(&self, options: BallOptions) {
+        self.ball.configure(options.clone(), self.folder.clone());
+        *self.appearance.lock().unwrap() = options;
+        self.refresh_tray();
+        settings_window::refresh();
+    }
+
+    /// Changing the appearance must not restart the model, the microphone or a running task.
+    pub fn apply_ball(&self, edit: impl FnOnce(BallOptions) -> Result<BallOptions>) -> Result<()> {
+        let _writer = accounts::SETTINGS_WRITE.lock().unwrap();
+        let mut known = self.read.lock().unwrap();
+        let path = self.accounts().0.settings();
+        let source = read_text(&path)?;
+        let (options, next) = edited(&source, edit)?;
+        if source != next {
+            replace_settings(&path, &source, &next)?;
+        }
+        // An unrelated edit still belongs to the normal file watcher.
+        if *known == source {
+            *known = next;
+        }
+        drop(known);
+        self.configure_ball(options);
+        Ok(())
+    }
+
+    pub fn reset_ball(&self) -> Result<()> {
+        self.hide(false);
+        self.apply_ball(|old| Ok(BallOptions { anchor: Default::default(), offset_x: 0, offset_y: 0, display: String::new(), ..old }))
+    }
+
     pub fn tray_is(&self, window: isize) {
         self.tray.store(window, Ordering::Relaxed);
     }
@@ -164,7 +216,7 @@ impl App {
         if let Front::Face(new) = &f {
             let old = std::mem::replace(&mut *self.face.lock().unwrap(), new.clone());
             self.off.told(&old, new);
-            if old.open != new.open {
+            if old.open != new.open || active(&old) != active(new) {
                 self.refresh_tray();
             }
         }
@@ -179,6 +231,10 @@ impl App {
 
     /// What the mouse and keyboard hook has found out.
     pub fn guard(&self, g: GuardEv) {
+        if let GuardEv::BallDrag { start, at, done } = g {
+            self.ball.drag(start, at, done);
+            return;
+        }
         let listens = self.face.lock().unwrap().listens();
         let halt = g == GuardEv::Halt;
         if halt {
@@ -252,6 +308,11 @@ impl App {
 
     /// The settings are different from now on.
     pub fn changed(&self, now: bool) {
+        if let Ok(cfg) = Config::load(&self.accounts().0.settings(), None, None)
+            && cfg.ball != self.ball_options()
+        {
+            self.configure_ball(cfg.ball);
+        }
         self.accounts().apply_proxy();
         let _ = self.orders.send(Order::Changed { now });
     }
@@ -267,6 +328,12 @@ impl App {
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
             Wish::Line(l) => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Moved { anchor, offset_x, offset_y, display } => {
+                if self.apply_ball(|old| Ok(BallOptions { anchor, offset_x, offset_y, display, ..old })).is_err() {
+                    self.ball.configure(self.ball_options(), self.folder.clone());
+                    ui::note(t("未能保存小球位置，请检查设置文件。", "Could not save the ball position. Check the settings file."));
+                }
+            }
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -353,14 +420,65 @@ fn rewritten(known: &mut String, last: &mut String, now: String) -> bool {
     done
 }
 
+/// Merge only changed fields with the current file under the same lock as
+/// account edits. The UI and a mouse drag can complete in either order.
+fn edited(source: &str, edit: impl FnOnce(BallOptions) -> Result<BallOptions>) -> Result<(BallOptions, String)> {
+    let options = edit(toml::from_str::<Config>(source).map_err(|_| anyhow::anyhow!("settings.toml"))?.ball)?;
+    let next = options.updated(source).map_err(anyhow::Error::msg)?;
+    Ok((options, next))
+}
+
+fn replace_settings(path: &std::path::Path, source: &str, next: &str) -> Result<()> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("ball-{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(format!("\u{feff}{}", next.replace('\n', "\r\n")).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        anyhow::ensure!(read_text(path)? == source, "{}", t("设置已更改，请重试", "Settings changed, try again"));
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+/// Allow hand edits to [ball] to take effect without restarting active work.
+fn appearance_only(was: &str, now: &str) -> Option<BallOptions> {
+    let rest = |s: &str| {
+        let mut t = toml::from_str::<toml::Table>(s).ok()?;
+        t.remove("ball");
+        Some(t)
+    };
+    if rest(was)? != rest(now)? {
+        return None;
+    }
+    let options = toml::from_str::<Config>(now).ok()?.ball;
+    options.check().ok()?;
+    Some(options)
+}
+
 /// Whatever is written into the settings file counts without a restart.
 async fn reread(app: Arc<App>) {
     let (file, mut last, mut tick) = (Home(app.folder.clone()).settings(), String::new(), tokio::time::interval(REREAD));
     loop {
         tick.tick().await;
-        // whoever writes it may have it to themselves for a moment
+        let writer = accounts::SETTINGS_WRITE.lock().unwrap();
+        let mut known = app.read.lock().unwrap();
         let Ok(now) = read_text(&file) else { continue };
-        if rewritten(&mut app.read.lock().unwrap(), &mut last, now) {
+        if now == last
+            && now != *known
+            && let Some(options) = appearance_only(&known, &now)
+        {
+            *known = now;
+            drop(known);
+            app.configure_ball(options);
+        } else if rewritten(&mut known, &mut last, now) {
+            drop(known);
+            drop(writer);
             app.changed(false);
         }
     }
@@ -411,6 +529,7 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
                     None => {}
                 },
                 Some(Order::Wish(Wish::Press(Press::Menu))) => app.menu(),
+                Some(Order::Wish(w @ Wish::Moved { .. })) => app.wish(w),
                 Some(Order::Wish(_)) => {}
             }
         }
@@ -433,7 +552,9 @@ pub fn start(guide: bool) -> Result<()> {
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
     let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
+    let options = Config::load(&home.settings(), None, None).map(|cfg| cfg.ball).unwrap_or_default();
     let app = Arc::new(App {
+        appearance: Mutex::new(options.clone()),
         ball,
         buttons,
         folder: home.0,
@@ -449,6 +570,7 @@ pub fn start(guide: bool) -> Result<()> {
         tray: AtomicIsize::new(0),
         runtime: runtime.handle().clone(),
     });
+    app.configure_ball(options);
     app.accounts().apply_proxy();
     app.speak();
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
@@ -511,6 +633,36 @@ mod tests {
         s.told(&on, &lost);
         s.told(&on, &Face { open: false, ..on.clone() });
         assert!(begins(&s));
+    }
+
+    #[test]
+    fn moving_and_saving_a_style_do_not_undo_each_other_or_restart_work() {
+        let base = "[model]\nquick = false\n[ball]\n";
+        let change = |b| Ok(BallOptions { scale: 0.75, ..b });
+        let drag = |b| Ok(BallOptions { display: "left".into(), offset_x: 42, ..b });
+        let (_, a) = edited(base, change).unwrap();
+        let (_, b) = edited(base, drag).unwrap();
+        for (prefs, text) in [edited(&a, drag).unwrap(), edited(&b, change).unwrap()] {
+            assert!(prefs.offset_x == 42 && prefs.display == "left" && prefs.scale == 0.75);
+            assert_eq!(appearance_only(base, &text), Some(prefs));
+            assert!(appearance_only(base, &text.replace("quick = false", "quick = true")).is_none());
+        }
+    }
+
+    #[test]
+    fn a_newer_external_edit_is_not_overwritten_by_a_late_drag() {
+        let dir = std::env::temp_dir().join(format!("sayhand-ball-edit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        let first = "[ball]\noffset_y = 12\n";
+        let newer = "[ball]\noffset_y = 50\n";
+        crate::prompts::write_text(&file, newer).unwrap();
+        assert!(replace_settings(&file, first, "[ball]\noffset_y = 3\n").is_err());
+        assert_eq!(read_text(&file).unwrap(), newer);
+        replace_settings(&file, newer, first).unwrap();
+        assert_eq!(read_text(&file).unwrap(), first);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

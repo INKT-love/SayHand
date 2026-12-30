@@ -1,11 +1,19 @@
-//! What the user sees of us while the interface is there: a ball in the middle of the upper edge with our pointer set into it, and beside it
+//! What the user sees of us while the interface is there: a movable ball with our pointer set into it, and beside it
 //! what is going on. When there is something to do the pointer flies out, leaves a gap, and comes back into it when that is over.
 //! Both windows let clicks through and are left out of captures. The mouse hook finds out whether the user means one of the buttons;
 //! only while no work can go on, and there is no hook, the ball takes the clicks itself.
 //! All sizes are in units: pixels at 100 % scaling.
 use crate::annotate::{Draw, Measure, Rgb};
 use crate::annotate_window::{D2, Dib};
-use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
+use crate::config::Ball as Options;
+use crate::overlay::{Bar, Pointer, Press, StopButton};
+use position::{Drag, Monitor, Point, Size};
+use std::path::PathBuf;
+
+#[path = "ball_position.rs"]
+mod position;
+#[path = "ball_style.rs"]
+mod style;
 use crate::trouble::Trouble;
 use crate::type_box::{self, Room, Said, Sizes, TypeBox};
 use crate::ui::{Face, Front, t};
@@ -96,6 +104,13 @@ pub enum Engine {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
     Press(Press),
+    /// Position only. Do not overwrite other settings that changed during a drag.
+    Moved {
+        anchor: crate::config::Anchor,
+        offset_x: i32,
+        offset_y: i32,
+        display: String,
+    },
     /// The button beside this was pressed.
     Mend(Trouble),
     /// This was typed.
@@ -355,15 +370,17 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
 
 impl Layout {
     /// What can be pressed, on the desktop. While the user types the strip belongs to the box they type in. `cross`: it is to be seen.
-    fn areas(&self, screen: [i32; 4], k: f32, typing: bool, cross: bool) -> Vec<(Press, [i32; 4])> {
-        let (x, y) = (screen[0] as f32 + (screen[2] as f32 - self.w * k) / 2.0, screen[1] as f32 + self.top * k);
-        let on = |[l, t, w, h]: [f32; 4]| [(x + l * k) as i32, ((y + t * k) as i32).max(screen[1]), (x + (l + w) * k).ceil() as i32, (y + (t + h) * k).ceil() as i32];
-        let whole = (if typing { Press::Field } else { Press::Ball }, on([0.0, 0.0, self.w, self.h]));
-        let half = CROSS / 2.0 + 2.0;
-        let cross = cross.then(|| (Press::Hide, on([self.cross.0 - half, self.cross.1 - half, 2.0 * half, 2.0 * half])));
-        // easier to hit than it looks
-        let mic = self.mic.map(|[l, t, w, h]| (Press::Mic, on([l - 4.0, t - 4.0, w + 8.0, h + 8.0])));
-        cross.into_iter().chain(mic).chain(self.buttons.iter().map(|(p, r, _)| (*p, on(*r)))).chain([whole]).collect()
+    fn areas(&self, ((x, y), (width, height)): (Size, Size), k: f32, typing: bool, cross: bool) -> Vec<(Press, [i32; 4])> {
+        let (dx, dy) = (width - self.w, height - self.h);
+        let on = |[l, t, w, h]: [f32; 4]| [(x + l * k).floor() as i32, (y + t * k).floor() as i32, (x + (l + w) * k).ceil() as i32, (y + (t + h) * k).ceil() as i32];
+        let whole = (if typing { Press::Field } else { Press::Ball }, on([0., 0., width, height]));
+        let half = CROSS / 2. + 2.;
+        let cross = cross.then(|| (Press::Hide, on([self.cross.0 + dx - half, self.cross.1 - half, 2. * half, 2. * half])));
+        let mic = self.mic.filter(|[l, ..]| l + dx - 4. >= HIGH).map(|[l, t, w, h]| (Press::Mic, on([l + dx - 4., t + dy - 4., w + 8., h + 8.])));
+        // During expansion the right edge travels across the ball. Never
+        // activate a confirmation on top of its icon or the user's text.
+        let buttons = self.buttons.iter().filter(|(_, [l, ..], _)| l + dx >= HIGH).map(|(p, [l, t, w, h], _)| (*p, on([l + dx, *t, *w, *h])));
+        cross.into_iter().chain(mic).chain(buttons).chain([whole]).collect()
     }
 }
 
@@ -836,6 +853,13 @@ impl Flight {
 // ---- all of it together ----
 
 enum Cmd {
+    Options(Options, PathBuf),
+    DisplaysChanged,
+    Drag {
+        start: Point,
+        at: Point,
+        done: bool,
+    },
     At(i32, i32),
     Press,
     Stay,
@@ -896,6 +920,18 @@ impl Ball {
         let _ = self.0.send(Cmd::Told(f));
     }
 
+    pub fn configure(&self, settings: Options, directory: PathBuf) {
+        let _ = self.0.send(Cmd::Options(settings, directory));
+    }
+
+    pub fn displays_changed(&self) {
+        let _ = self.0.send(Cmd::DisplaysChanged);
+    }
+
+    pub fn drag(&self, start: Point, at: Point, done: bool) {
+        let _ = self.0.send(Cmd::Drag { start, at, done });
+    }
+
     pub fn engine(&self, e: Engine) {
         let _ = self.0.send(Cmd::Engine(e));
     }
@@ -937,7 +973,14 @@ struct Stage {
     glass: Glass,
     flight: Flight,
     state: State,
-    screen: [i32; 4],
+    settings: Options,
+    directory: PathBuf,
+    monitor: Monitor,
+    follow: Point,
+    drag: Option<Drag>,
+    /// When there are no hooks (startup or a failed connection), the glass gets the press.
+    local_press: Option<Point>,
+    idle_icon: Option<Picture>,
     k: f32,
     pictures: Pictures,
     look: Option<Look>,
@@ -975,8 +1018,9 @@ struct Stage {
 
 impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
-        let [x0, y0, x1, y1] = display((0, 0));
-        let k = scaling((0, 0));
+        let monitor = Monitor::at((0, 0));
+        let settings = Options::default();
+        let k = monitor.scale(&settings);
         let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
@@ -988,7 +1032,13 @@ impl Stage {
             glass: Glass::new(w!("sayhand ball"))?,
             flight: Flight::new(FLYING, Duration::from_secs(4))?,
             state,
-            screen: [x0, y0, x1 - x0, y1 - y0],
+            settings,
+            directory: PathBuf::new(),
+            monitor,
+            follow: (0, 0),
+            drag: None,
+            local_press: None,
+            idle_icon: None,
             k,
             pictures: Pictures::new(k, FLYING)?,
             look: None,
@@ -1039,14 +1089,15 @@ impl Stage {
             }
             if let Some((x, y, right)) = PRESSED.take() {
                 match self.buttons.at(x, y) {
+                    Some(Press::Ball) if !right && self.state.engine != Engine::On => self.local_press = Some((x, y)),
                     Some(p) => self.on(Cmd::Pressed(if right { Press::Menu } else { p })),
                     // only its shadow is there
                     None if !right => self.stop_typing(),
                     None => {}
                 }
             }
+            self.local_drag();
             self.settle();
-            self.hover();
             self.draw();
             if quick {
                 // one picture for each the screen shows
@@ -1060,7 +1111,7 @@ impl Stage {
     /// Something is on its way from one place to another.
     fn hurries(&self, now: Instant) -> bool {
         [&self.wide, &self.high, &self.top, &self.white, &self.grey, &self.ink, &self.stir, &self.cross].iter().any(|g| g.moves(now)) || self.flight.moves(now)
-            || self.comes.is_some()
+            || self.comes.is_some() || self.local_press.is_some()
             || self.wobble(now) != (0.0, 0.0)
             || self.state.pushed(now).is_some()
             || self.state.start(now) > 0.0
@@ -1073,6 +1124,21 @@ impl Stage {
     fn on(&mut self, c: Cmd) {
         let now = Instant::now();
         match c {
+            Cmd::Options(settings, directory) => {
+                let artwork = settings.icon != self.settings.icon || settings.style != self.settings.style || directory != self.directory;
+                let placement = settings.anchor != self.settings.anchor
+                    || settings.offset_x != self.settings.offset_x
+                    || settings.offset_y != self.settings.offset_y
+                    || settings.display != self.settings.display
+                    || settings.scale != self.settings.scale;
+                self.directory = directory;
+                self.settings = settings;
+                if placement || artwork {
+                    self.refresh_display(artwork);
+                }
+            }
+            Cmd::DisplaysChanged => self.refresh_display(false),
+            Cmd::Drag { start, at, done } => self.drag_to(start, at, done, now),
             Cmd::At(x, y) => self.flight.go(x, y, self.home(now)),
             Cmd::Press => (self.flight.busy, self.flight.tapped) = (now, Some(now)),
             Cmd::Stay => {
@@ -1087,8 +1153,14 @@ impl Stage {
                 self.flight.leave(self.home(now), now);
             }
             Cmd::Told(f) => {
-                if let Front::Face(Face { place: Some((screen, k)), .. }) = &f {
-                    self.move_to(*screen, *k);
+                if let Front::Face(Face { place: Some(([x, y, w, h], _)), .. }) = &f {
+                    let follow = (x + w / 2, y + h / 2);
+                    if self.follow != follow {
+                        self.follow = follow;
+                        if self.drag.is_none() && self.settings.display.is_empty() && self.typing.is_none() {
+                            self.refresh_display(false);
+                        }
+                    }
                 }
                 // whoever says something about itself is there
                 if matches!(f, Front::Face(_)) && self.state.engine == Engine::Starting {
@@ -1098,6 +1170,10 @@ impl Stage {
             }
             Cmd::Engine(e) => {
                 if e != Engine::On {
+                    if self.drag.is_some() {
+                        self.refresh_display(false);
+                    }
+                    self.local_press = None;
                     self.state.face = Face::default();
                     self.flight.stays = false;
                     self.flight.leave(self.home(now), now);
@@ -1174,9 +1250,10 @@ impl Stage {
         }
         let own = self.own.clone();
         let hint = if self.state.face.live && self.state.face.mic { t("说话或输入", "Talk or type") } else { t("输入", "Type") };
-        let (k, wide) = (self.k, self.screen[2] as f32 / self.k - 24.0);
+        let (k, wide) = (self.k, self.monitor.work[2] as f32 / self.k - 24.0);
         let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
-        let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        let (x, y) = self.monitor.corner(&self.settings, k, (SHORT.min(wide), HIGH));
+        let at = ((x + WORDS * k).round() as i32, (y + 12.0 * k).round() as i32);
         let said = move |s| {
             let _ = own.send(match s {
                 Said::Room(r) => Cmd::Room(r),
@@ -1190,27 +1267,107 @@ impl Stage {
     }
 
     fn stop_typing(&mut self) {
-        (self.typing, self.state.typing) = (None, None);
+        let was = self.typing.take();
+        self.state.typing = None;
+        if was.is_some() {
+            self.refresh_display(false);
+        }
     }
 
-    /// Onto another display, or one that has changed.
-    fn move_to(&mut self, screen: [i32; 4], k: f32) {
-        if screen == self.screen && k == self.k {
-            return;
-        }
-        self.stop_typing();
+    fn refresh_display(&mut self, reload_icon: bool) {
+        self.drag = None;
+        let monitor = Monitor::selected(&self.settings.display, self.follow);
+        self.move_to(monitor, reload_icon);
+    }
+
+    fn move_to(&mut self, monitor: Monitor, reload_icon: bool) {
+        // Resizing the native edit control would destroy its draft. Keep the
+        // old font until the field closes, even if the display was unplugged.
+        let k = if self.typing.is_some() { self.k } else { monitor.scale(&self.settings) };
         if k != self.k {
             let Ok(p) = Pictures::new(k, self.flight.size) else { return };
-            (self.pictures, self.k, self.flight.plain) = (p, k, None);
+            (self.pictures, self.flight.plain) = (p, None);
         }
-        self.screen = screen;
-        (self.strip, self.look) = (None, None);
+        if reload_icon || k != self.k {
+            self.idle_icon = style::idle_icon(&self.settings, &self.directory, k);
+        }
+        if k != self.k || monitor != self.monitor {
+            self.k = k;
+            self.monitor = monitor;
+            self.look = None;
+        }
+        self.strip = None;
+        self.rests = false;
     }
 
-    /// Where the corner of the strip is on the desktop now, and how large it is in units.
-    fn place(&self, now: Instant) -> ((f32, f32), (f32, f32)) {
-        let (w, h) = (self.wide.at(now).max(HIGH), self.high.at(now).max(HIGH));
-        ((self.screen[0] as f32 + (self.screen[2] as f32 - w * self.k) / 2.0, self.screen[1] as f32 + self.top.at(now) * self.k), (w, h))
+    /// Only while a button pressed on our own window is down; the window
+    /// cannot use mouse capture outside the foreground process.
+    fn local_drag(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        let Some(start) = self.local_press else { return };
+        let mut point = POINT::default();
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        if self.state.engine == Engine::On || unsafe { GetCursorPos(&mut point) }.is_err() {
+            self.local_press = None;
+            self.drag_to(start, start, true, Instant::now());
+            return;
+        }
+        let at = (point.x, point.y);
+        if !down {
+            self.local_press = None;
+        }
+        if down && self.drag.as_ref().is_some_and(|d| d.at == at) {
+            return;
+        }
+        if self.drag.is_some() || at.0.abs_diff(start.0) >= unsafe { GetSystemMetrics(SM_CXDRAG) } as u32 || at.1.abs_diff(start.1) >= unsafe { GetSystemMetrics(SM_CYDRAG) } as u32 {
+            self.drag_to(start, at, !down, Instant::now());
+        }
+    }
+
+    fn drag_to(&mut self, start: Point, at: Point, done: bool, now: Instant) {
+        if done && start == at {
+            if self.drag.is_some() {
+                self.refresh_display(false);
+            }
+            return;
+        }
+        if self.look.is_none() && self.drag.is_none() || self.typing.is_some() || self.comes.is_some() {
+            return;
+        }
+        if self.drag.as_ref().is_none_or(|d| d.start != start) {
+            let ((x, y), _) = self.place(now);
+            self.drag = Some(Drag { start, at, grab: ((start.0 as f32 - x) / self.k, (start.1 as f32 - y) / self.k) });
+        }
+        if let Some(d) = &mut self.drag {
+            d.at = at;
+        }
+        // The work area and DPI belong to the destination, not the model's screenshot.
+        let monitor = Monitor::at(at);
+        if monitor != self.monitor {
+            self.move_to(monitor, false);
+        }
+        self.rests = false;
+        if done {
+            let (corner, size) = self.place(now);
+            self.drag = None;
+            self.settings = self.monitor.dropped(corner, self.k, size, &self.settings);
+            let s = &self.settings;
+            (self.wish)(Wish::Moved { anchor: s.anchor, offset_x: s.offset_x, offset_y: s.offset_y, display: s.display.clone() });
+        }
+    }
+
+    /// One source of desktop coordinates for drawing, hit testing, typing and returning the pointer.
+    fn place(&self, now: Instant) -> (Size, Size) {
+        let [_, _, width, height] = self.monitor.work;
+        let size = (self.wide.at(now).min(width as f32 / self.k - 20.).max(HIGH), self.high.at(now).min(height as f32 / self.k - 18.).max(HIGH));
+        let corner = if let Some(drag) = &self.drag {
+            drag.corner(&self.monitor, self.k, size)
+        } else {
+            let (x, y) = self.monitor.corner(&self.settings, self.k, size);
+            let slide = (self.top.at(now) - TOP) * self.k;
+            (x, if position::bottom(self.settings.anchor) { y - slide } else { y + slide })
+        };
+        (corner, size)
     }
 
     /// How much the strip is squeezed from above and below, and from the sides.
@@ -1222,28 +1379,41 @@ impl Stage {
     }
 
     /// The little cross is there while the mouse is on the ball or on what stands beside it.
-    fn hover(&mut self) {
+    fn hover(&mut self, now: Instant) {
         let may = self.look.is_some() && self.comes.is_none() && (self.state.typing.is_some() || self.state.idle());
         let mut p = POINT::default();
-        let over = may && unsafe { GetCursorPos(&mut p) }.is_ok() && self.layout.areas(self.screen, self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
+        let over = may
+            && unsafe { GetCursorPos(&mut p) }.is_ok()
+            && self.layout.areas(self.place(now), self.k, false, true).iter().any(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&p.x) && (*y0..*y1).contains(&p.y));
         if over != std::mem::replace(&mut self.over, over) {
             self.cross.go(if over { 1.0 } else { 0.0 }, Instant::now());
             self.rests = false;
-            self.touchable();
         }
     }
 
     /// Tell the hook where the buttons are.
-    fn touchable(&self) {
+    fn touchable(&self, now: Instant) {
         let Some(look) = &self.look else { return self.buttons.set_all(vec![]) };
-        self.buttons.set_all(self.layout.areas(self.screen, self.k, look.typing.is_some(), self.over));
+        let mut areas = self.layout.areas(self.place(now), self.k, look.typing.is_some(), self.over);
+        let [x, y, w, h] = self.monitor.work;
+        // The entrance animation may begin behind a reserved taskbar.
+        for (_, [left, top, right, bottom]) in &mut areas {
+            *left = (*left).max(x);
+            *right = (*right).min(x + w);
+            *top = (*top).max(y);
+            *bottom = (*bottom).min(y + h);
+        }
+        areas.retain(|(_, [l, t, r, b])| l < r && t < b);
+        if look.right == Right::Answer && (self.wide.moves(now) || self.ink.moves(now) || self.top.moves(now)) {
+            areas.retain(|(p, _)| !matches!(p, Press::Yes | Press::No));
+        }
+        self.buttons.set_all(areas);
     }
 
     /// Where the tip of the pointer is while it is in the ball.
     fn home(&self, now: Instant) -> (f32, f32) {
         let k = self.k;
-        let x = self.screen[0] as f32 + (self.screen[2] as f32 - self.wide.at(now) * k) / 2.0;
-        let y = self.screen[1] as f32 + self.top.at(now).max(-HIGH) * k;
+        let ((x, y), _) = self.place(now);
         (x + (LEFT + TIP * FRAME) * k, y + ((HIGH / 2.0 - MID * FRAME) + TIP * FRAME) * k)
     }
 
@@ -1252,13 +1422,16 @@ impl Stage {
         let now = Instant::now();
         // it is not in two places
         let Some(look) = self.state.look(now).filter(|_| self.comes.is_none()) else {
-            if self.look.take().is_some() {
+            if self.look.take().is_some() || self.glass.shown && self.comes.is_none() {
+                if self.drag.is_some() {
+                    self.refresh_display(false);
+                }
+                self.buttons.set_all(Vec::new());
                 self.stop_typing();
                 self.glass.hide();
                 self.top.jump(-HIGH - 8.0);
                 self.over = false;
                 self.cross.jump(0.0);
-                self.touchable();
             }
             return;
         };
@@ -1290,7 +1463,6 @@ impl Stage {
         self.steady = self.look.as_ref().is_some_and(|was| was.typing.is_some() == look.typing.is_some()) && kinds(&l) == kinds(&self.layout);
         (self.layout, self.look) = (l, Some(look));
         (self.strip, self.rests) = (None, false);
-        self.touchable();
     }
 
     /// The words of this layout as pictures, and where they go in units.
@@ -1316,6 +1488,7 @@ impl Stage {
         if self.arrive(now) {
             return;
         }
+        self.hover(now);
         let home = self.home(now);
         let back = self.flight.draw(&self.pictures, self.k, home, now);
         let was = std::mem::replace(&mut self.out, self.flight.out());
@@ -1330,7 +1503,9 @@ impl Stage {
             return;
         }
         let (p, at) = self.picture(&look, now);
-        let _ = self.glass.show(&p, at, 1.0);
+        if self.glass.show(&p, at, 1.0).is_ok() {
+            self.touchable(now);
+        }
     }
 
     /// The ball on its way from a window to its place. False: it is there.
@@ -1338,7 +1513,8 @@ impl Stage {
         let Some((since, from, side, p)) = &self.comes else { return false };
         let k = self.k;
         let t = now.saturating_duration_since(*since).as_secs_f32() / ARRIVES;
-        let to = (self.screen[0] as f32 + self.screen[2] as f32 / 2.0 + (LEFT + MID * FRAME - HIGH / 2.0) * k, self.screen[1] as f32 + (TOP + HIGH / 2.0) * k);
+        let (x, y) = self.monitor.corner(&self.settings, k, (HIGH, HIGH));
+        let to = (x + (LEFT + MID * FRAME) * k, y + HIGH / 2.0 * k);
         if t >= 1.0 {
             self.comes = None;
             // right where it has come to
@@ -1361,13 +1537,12 @@ impl Stage {
     /// The strip with everything on it, and where its corner goes on the desktop.
     fn picture(&mut self, look: &Look, now: Instant) -> (Picture, (i32, i32)) {
         let k = self.k;
-        let ((left, _), (w, h)) = self.place(now);
-        let top = self.top.at(now);
+        let ((left, top), (w, h)) = self.place(now);
         let (white, grey, ink) = (self.white.at(now).clamp(0.0, 1.0), self.grey.at(now).clamp(0.0, 1.0), self.ink.at(now).clamp(0.0, 1.0));
         // the window is a little larger than the strip, for the shadow; its corner is on a whole pixel
-        let corner = ((left - SHADOW * k).floor(), self.screen[1] as f32 + ((top - TOP) * k).floor());
+        let corner = ((left - SHADOW * k).floor(), (top - TOP * k).floor());
         let size = (((w + 2.0 * SHADOW) * k).ceil() as usize + 1, ((h + TOP + SHADOW) * k).ceil() as usize + 1);
-        let (x, y) = (left - corner.0, self.screen[1] as f32 + top * k - corner.1);
+        let (x, y) = (left - corner.0, top - corner.1);
         let key = [size.0 as f32, size.1 as f32, x, y, w * k, white];
         let (flat, thin) = self.wobble(now);
         if self.strip.as_ref().is_none_or(|s| s.0 != key || self.high.moves(now) || self.wobbled.is_some()) {
@@ -1417,16 +1592,21 @@ impl Stage {
         if size == 1.0 {
             at = (at.0.round(), at.1.round());
         }
-        let pics = &self.pictures;
-        p.stamp(&pics.ball, at, side * size, 1.0, None);
-        if self.out && look.pose == Pose::Think {
-            // light goes through it while the pointer is away at work
-            p.stamp(&pics.light, at, side * size, 0.5 - 0.5 * (std::f32::consts::TAU * (now - self.born).as_secs_f32() / 1.7).cos(), None);
-        }
-        p.stamp(&pics.ball_off, at, side * size, grey, None);
-        if !self.out {
-            p.stamp(&pics.pen, at, side * size, 1.0, None);
-            p.stamp(&pics.pen_off, at, side * size, grey, None);
+        if let Some(icon) = self.idle_icon.as_ref().filter(|_| look.bare() && matches!(look.pose, Pose::Off | Pose::Rest) && !self.out) {
+            let width = icon.w as f32 * size;
+            p.stamp(icon, (x + (HIGH * k - width) / 2., y + (HIGH * k - width) / 2.), width, 1. - 0.3 * grey, None);
+        } else {
+            let pics = &self.pictures;
+            p.stamp(&pics.ball, at, side * size, 1.0, None);
+            if self.out && look.pose == Pose::Think {
+                // light goes through it while the pointer is away at work
+                p.stamp(&pics.light, at, side * size, 0.5 - 0.5 * (std::f32::consts::TAU * (now - self.born).as_secs_f32() / 1.7).cos(), None);
+            }
+            p.stamp(&pics.ball_off, at, side * size, grey, None);
+            if !self.out {
+                p.stamp(&pics.pen, at, side * size, 1.0, None);
+                p.stamp(&pics.pen_off, at, side * size, grey, None);
+            }
         }
         let cross = self.cross.at(now);
         if cross > 0.01 {
@@ -1562,12 +1742,45 @@ mod tests {
     }
 
     #[test]
+    fn animated_buttons_and_input_use_the_same_negative_screen_coordinates() {
+        use crate::config::Anchor::*;
+        let screen = Monitor { work: [-1920, -1048, 1920, 1048], dpi: 2., name: String::new() };
+        for anchor in [TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight] {
+            let opts = Options { anchor, scale: 0.8, ..Default::default() };
+            let k = screen.scale(&opts);
+            let l = layout(&Look::words("确定要继续吗？", Right::Answer, Pose::Rest), &Even, k);
+            let opening = (70., HIGH);
+            let at = screen.corner(&opts, k, opening);
+            assert!(l.areas((at, opening), k, false, false).iter().all(|(p, _)| *p == Press::Ball));
+            for width in [l.w - 30., l.w, l.w + 12.] {
+                let size = (width, l.h);
+                let at = screen.corner(&opts, k, size);
+                let b = StopButton::default();
+                b.set_all(l.areas((at, size), k, false, false));
+                for (dx, expected) in [(30., Press::Yes), (90., Press::No)] {
+                    assert_eq!(b.at((at.0 + (width - dx) * k).floor() as i32, (at.1 + 22. * k).floor() as i32), Some(expected));
+                }
+            }
+            for (w, h) in [(SHORT, HIGH), (LONG, 120.)] {
+                let at = screen.corner(&opts, k, (w, h));
+                let [x, y, right, bottom] = field(at, (w, h), 24, k);
+                assert!(x >= -1920 && right < 0 && y >= -1048 && bottom <= 0 && x < right && y < bottom);
+            }
+        }
+    }
+
+    #[test]
     fn buttons_are_where_they_are_drawn() {
+        let placed = |l: &Layout, work, k| {
+            let monitor = Monitor { work, dpi: k, name: String::new() };
+            let size = (l.w, l.h);
+            (monitor.corner(&Options::default(), k, size), size)
+        };
         for k in [1.0, 1.5] {
             let screen = [1920, 0, 2560, 1440];
             let l = layout(&Look::words("发送？", Right::Answer, Pose::Rest), &Even, k);
             let b = StopButton::default();
-            b.set_all(l.areas(screen, k, false, false));
+            b.set_all(l.areas(placed(&l, screen, k), k, false, false));
             let (left, mid) = (1920.0 + (2560.0 - l.w * k) / 2.0, ((TOP + HIGH / 2.0) * k) as i32);
             let at = |u: f32| b.at((left + u * k) as i32, mid);
             assert_eq!(at(20.0), Some(Press::Ball));
@@ -1578,7 +1791,7 @@ mod tests {
         }
         // the little cross is at the upper right corner, above the button that stops everything
         let l = layout(&Look::words("聆听中", Right::Stop, Pose::Rest), &Even, 1.0);
-        let areas = l.areas([0, 0, 1920, 1080], 1.0, false, true);
+        let areas = l.areas(placed(&l, [0, 0, 1920, 1080], 1.0), 1.0, false, true);
         assert_eq!(areas.iter().map(|a| a.0).collect::<Vec<_>>(), [Press::Hide, Press::Stop, Press::Ball]);
         let corner = |a: &[(Press, [i32; 4])]| (a[0].1[2] - a.last().unwrap().1[2], a[0].1[1] - a.last().unwrap().1[1]);
         assert!(areas[1].1[2] == areas[2].1[2] && areas[0].1[0] < areas[1].1[2] && corner(&areas).0 > 0);
@@ -1586,8 +1799,8 @@ mod tests {
         // where the user types lies inside the strip, and beside the microphone, however much they have typed
         for (long, rows) in [(false, 1), (true, 1), (true, 5)] {
             let l = layout(&Look { typing: Some(Room { long, rows, row: 19 }), mic: true, ..Look::ball(Pose::Rest) }, &Even, 1.0);
-            assert_eq!(corner(&l.areas([0, 0, 1920, 1080], 1.0, true, true)), listens, "in the same place while they type");
-            let areas = l.areas([0, 0, 1920, 1080], 1.0, true, false);
+            assert_eq!(corner(&l.areas(placed(&l, [0, 0, 1920, 1080], 1.0), 1.0, true, true)), listens, "in the same place while they type");
+            let areas = l.areas(placed(&l, [0, 0, 1920, 1080], 1.0), 1.0, true, false);
             let f = field((960.0 - l.w / 2.0, TOP), (l.w, l.h), 19, 1.0);
             assert!(areas[0].0 == Press::Mic && f[2] <= areas[0].1[0]);
             assert!(areas[1].0 == Press::Field && f[0] > areas[1].1[0] && f[1] > areas[1].1[1] && f[3] < areas[1].1[3]);
@@ -1663,7 +1876,7 @@ mod tests {
             ];
             for k in [1.0f32, 1.5, 2.0] {
                 let mut s = Stage::new(StopButton::default(), channel().0, Box::new(|_| {})).unwrap();
-                s.move_to([0, 0, (460.0 * k) as i32, (110.0 * k) as i32], k);
+                s.move_to(Monitor { work: [0, 0, (500.0 * k) as i32, (400.0 * k) as i32], dpi: k, name: String::new() }, false);
                 let (cw, ch) = ((460.0 * k) as u32, (110.0 * k) as u32);
                 let mut all = image::RgbImage::new(cw * 2, ch * (faces.len() as u32 + 7));
                 let mut row = 0;

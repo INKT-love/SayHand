@@ -335,6 +335,9 @@ fn gpt(cfg: &Config) -> &str {
     used_as(cfg, Api::OpenAi)
 }
 
+/// A drag may finish while the settings window is saving a different section.
+pub(crate) static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct Accounts(pub Home);
 
 impl Accounts {
@@ -454,6 +457,7 @@ impl Accounts {
 
     /// `gone`: a section that is not to be there any more.
     fn write_but(&self, lines: Lines, gone: Option<&str>) -> Result<()> {
+        let _writer = SETTINGS_WRITE.lock().unwrap();
         let path = self.0.settings();
         let mut all = read_text(&path)?;
         for (section, key, value) in lines {

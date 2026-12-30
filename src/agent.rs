@@ -4106,7 +4106,7 @@ impl Agent {
             // whoever types needs the keyboard for that, so the work waits
             GuardEv::Front(Press::Ball) => self.takes_over(None),
             GuardEv::Front(Press::Mic) => self.open_by_hand(),
-            GuardEv::Front(_) => {}
+            GuardEv::Front(_) | GuardEv::BallDrag { .. } => {}
             GuardEv::Again => self.try_again(),
             GuardEv::Stop => {
                 self.talks.clear();

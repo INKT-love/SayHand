@@ -7,6 +7,7 @@
 
 # working files of a local installation
 /settings.toml
+/settings.ball-*.tmp
 /prompts/
 /logs/
 /backup-*/
