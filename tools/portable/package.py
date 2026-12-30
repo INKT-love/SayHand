@@ -48,6 +48,7 @@ SOURCE_FILES = (
     "README.md",
     "README.en.md",
     "AB-TESTING.md",
+    "docs/images/ball-placement.png",
     *(f"docs/images/ball-{state}.png" for state in ("confirm", "idle", "listening", "working")),
     *(f"docs/images/{page}-{language}.png" for language in ("zh", "en") for page in ("account", "own", "services", "settings")),
     "defaults/SETTINGS.md",
@@ -274,9 +275,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit", required=True, help="full 40-character commit SHA matching the build")
     args = parser.parse_args(argv)
     try:
+        # Release entry point only. The assembly helpers are also used by
+        # offline tests with synthetic Git objects and synthetic binaries.
+        sys.path.insert(0, str(ROOT / "tools"))
+        from baseline import verify_release
+        verify_release(ROOT, args.commit)
         folder, archive = package(repo=ROOT, **vars(args))
         digest = sha256(archive.read_bytes())
-    except (PackageError, OSError) as error:
+    except (PackageError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Packaging failed: {error}", file=sys.stderr)
         return 1
     print(f"Directory: {folder}")
