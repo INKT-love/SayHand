@@ -192,6 +192,8 @@ F write_along::tests::interrupted_streams_do_not_reconnect_and_resend_their_reco
 F write_along::tests::previous_stream_items_cannot_overwrite_the_next_recording
 
 [routing]
+* config::tests::quoted_sections_keep_their_spelling_when_a_missing_setting_is_added
+* accounts::manual_service_tests::editing_an_imported_quoted_service_keeps_the_other_accounts
 * agent::live_decisions::tests::a_newer_answer_supersedes_old_and_duplicate_answers
 * agent::live_decisions::tests::merged_decisions_skip_missing_older_ones_and_only_cover_their_source
 * agent::live_decisions::tests::transcript_history_is_bounded_and_expired_sources_are_not_rebound

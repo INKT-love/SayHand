@@ -1157,13 +1157,23 @@ pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String>
     Ok(out)
 }
 
+/// Match a table header by its TOML path, including quoted names and whitespace.
+fn is_section(line: &str, path: &[&str]) -> bool {
+    if !line.trim_start().starts_with('[') {
+        return false;
+    }
+    let Ok(table) = toml::from_str::<Table>(line) else { return false };
+    let root = Value::Table(table);
+    path.iter().try_fold(&root, |v, key| v.get(*key)).and_then(Value::as_table).is_some_and(|t| t.is_empty())
+}
+
 /// The settings without this section. Remarks stay: they may belong to what comes next.
 pub fn without(own: &str, section: &str) -> Result<String, String> {
     let path: Vec<&str> = section.split('.').collect();
     let lines: Vec<usize> = entries(own).iter().filter(|e| e.on && e.path.len() == path.len() + 1 && e.path.iter().zip(&path).all(|(a, b)| a == b)).map(|e| e.line).collect();
     let mut text: Vec<&str> = vec![];
     for (i, l) in own.lines().enumerate() {
-        if l.split('#').next().unwrap_or("").trim() == format!("[{section}]") {
+        if is_section(l, &path) {
             // the empty line before it was put there with it
             if text.last().is_some_and(|l| l.trim().is_empty()) {
                 text.pop();
@@ -1190,7 +1200,7 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
         let remark = behind.map(|i| old[i + 1..].to_string());
         let at = behind.map_or(0, |i| old[..i + 1].chars().count());
         text[e.line] = remark.map_or(new.clone(), |r| format!("{new:<w$}{r}", w = at.max(new.len() + 1)));
-    } else if let Some(i) = text.iter().position(|l| l.split('#').next().unwrap_or("").trim() == format!("[{section}]")) {
+    } else if let Some(i) = text.iter().position(|l| is_section(l, &path[..path.len() - 1])) {
         text.insert(i + 1, new);
     } else {
         text.extend([String::new(), format!("[{section}]"), new]);
@@ -1420,6 +1430,31 @@ mod tests {
         assert_eq!(with_line("[live]\ngate = 0.5\n[model] # a\nquick = true\n", "model", "provider", "\"deepseek\"").unwrap(), "[live]\ngate = 0.5\n[model] # a\nprovider = \"deepseek\"\nquick = true\n");
         assert_eq!(with_line("", "model", "provider", "\"deepseek\"").unwrap().trim(), "[model]\nprovider = \"deepseek\"");
         assert!(with_line("model = { quick = true }\n", "model", "provider", "\"deepseek\"").is_err());
+    }
+
+    #[test]
+    fn quoted_sections_keep_their_spelling_when_a_missing_setting_is_added() {
+        for header in [r#"["service"."codex"]"#, "[ 'service' . codex ]  # account", "[service.codex]"] {
+            let original = format!("{header}\nname = 'Gateway' # keep\nmodel = 'work'\n[service.speech]\nspeech_model = 'voice'\n");
+            let updated = with_line(&original, "service.codex", "speech_model", r#""""#).unwrap();
+            let before: Table = toml::from_str(&original).unwrap();
+            let mut wanted = before.clone();
+            wanted["service"]["codex"].as_table_mut().unwrap().insert("speech_model".into(), Value::from(""));
+            assert_eq!(toml::from_str::<Table>(&updated).unwrap(), wanted);
+            assert!(updated.starts_with(header) && updated.contains("name = 'Gateway' # keep"));
+            let edited = with_line(&updated, "service.codex", "model", "'new work'").unwrap();
+            assert_eq!(with_line(&edited, "service.codex", "model", "'new work'").unwrap(), edited);
+            let removed = without(&edited, "service.codex").unwrap();
+            assert!(!removed.contains("Gateway") && !removed.contains(header));
+            assert!(removed.contains("[service.speech]") && removed.contains("speech_model = 'voice'"));
+            assert_eq!(toml::from_str::<Table>(&removed).unwrap()["service"]["speech"], before["service"]["speech"]);
+        }
+        // A literal dot in a quoted section name is not a nested section.
+        let original = "[\"service.codex\"]\nmodel = 'other'\n";
+        let updated = with_line(original, "service.codex", "speech_model", "'voice'").unwrap();
+        let parsed: Table = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed["service.codex"]["model"].as_str(), Some("other"));
+        assert_eq!(parsed["service"]["codex"]["speech_model"].as_str(), Some("voice"));
     }
 
     #[test]

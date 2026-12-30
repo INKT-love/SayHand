@@ -1094,6 +1094,36 @@ speech_protocol = "form"
     }
 
     #[test]
+    fn editing_an_imported_quoted_service_keeps_the_other_accounts() {
+        let original = r#"["service"."codex"]
+name = 'Gateway'
+url = 'https://gateway.example/v1'
+model = 'work'
+format = 'responses'
+effort = 'low'
+["service"."voice"]
+url = 'https://speech.example/v1'
+speech_model = 'asr'
+"#;
+        let cfg = Config::from_text(original).unwrap();
+        let voice = cfg.services().into_iter().find(|s| s.id == "voice").unwrap();
+        let mut service = cfg.services().into_iter().find(|s| s.id == "codex").unwrap();
+        service.model = "new-work".into();
+        let mut settings = original.to_string();
+        for _ in 0..2 {
+            for (section, key, value) in listed(&service) {
+                settings = with_line(&settings, &section, key, &value).unwrap();
+            }
+            let cfg = Config::from_text(&settings).unwrap();
+            assert_eq!(cfg.services().into_iter().find(|s| s.id == "codex").unwrap(), service);
+            assert_eq!(cfg.services().into_iter().find(|s| s.id == "voice").unwrap(), voice);
+            assert_eq!(settings.matches(r#"["service"."codex"]"#).count(), 1);
+        }
+        let remaining = without(&settings, "service.codex").unwrap();
+        assert_eq!(Config::from_text(&remaining).unwrap().services(), vec![voice]);
+    }
+
+    #[test]
     fn saving_service_lines_roundtrips_every_manual_option_without_a_key() {
         let service = Service {
             id: "manual".into(), name: "Gateway".into(), url: "https://gateway.example/v1".into(),
