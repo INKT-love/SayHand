@@ -476,6 +476,14 @@ impl Window {
                 }
                 self.state();
             }
+            "ball-set" => {
+                let done = apply_ball_changes(&self.app, &m["changes"]);
+                self.say(&json!({"say": "ball-saved", "request_id": m["request_id"], "ok": done.is_ok(), "why": done.err().map(|e| format!("{e:#}")).unwrap_or_default(), "ball": ball_state(&self.app)}));
+            }
+            "ball-reset" => {
+                let done = self.app.reset_ball();
+                self.say(&json!({"say": "ball-saved", "request_id": m["request_id"], "ok": done.is_ok(), "why": done.err().map(|e| format!("{e:#}")).unwrap_or_default(), "ball": ball_state(&self.app)}));
+            }
             "connect" => {
                 let (Some(who), Some(side), app, key) = (who, side, self.app.clone(), s("key").to_string()) else { return };
                 let mics = self.mics.clone().unwrap_or_default();
@@ -768,7 +776,53 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
     s["services"] = more(app, s["services"].take());
+    s["ball"] = ball_state(app);
     s
+}
+
+/// Only the appearance fields this page needs; not the rest of the settings,
+/// the remembered display's device name, or the optional status-file switch.
+fn ball_state(app: &App) -> Value {
+    let all = serde_json::to_value(app.ball_options()).unwrap_or_default();
+    json!({
+        "anchor": all["anchor"], "offset_x": all["offset_x"], "offset_y": all["offset_y"],
+        "scale": all["scale"], "style": all["style"], "icon": all["icon"], "tray": all["tray"],
+        "remembered": all["display"].as_str().is_some_and(|s| !s.is_empty()),
+    })
+}
+
+/// Merge into the latest options so saving one control does not undo a drag
+/// or a change from the tray made while this page was open.
+fn apply_ball_changes(app: &App, changes: &Value) -> Result<()> {
+    let changes = changes.as_object().context(t("小球设置格式无效", "Invalid ball settings"))?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    app.apply_ball(|current| {
+        let mut options = serde_json::to_value(current)?;
+        let all = options.as_object_mut().context(t("无法读取小球设置", "Cannot read ball settings"))?;
+        for (key, value) in changes {
+            let valid = match key.as_str() {
+                "anchor" => value.as_str().is_some_and(|s| ["top_left", "top_center", "top_right", "bottom_left", "bottom_center", "bottom_right"].contains(&s)),
+                "offset_x" | "offset_y" => value.as_i64().is_some_and(|n| (-32768..=32768).contains(&n)),
+                "scale" => value.as_f64().is_some_and(|n| (0.65..=1.5).contains(&n)),
+                "style" => value.as_str().is_some_and(|s| ["default", "mono"].contains(&s)),
+                "tray" => value.as_str().is_some_and(|s| ["always", "active", "never"].contains(&s)),
+                "icon" => value.as_str().is_some_and(|s| {
+                    s.len() <= 4096
+                        && !s.chars().any(char::is_control)
+                        && !s.contains("://")
+                        && !s.starts_with("\\\\")
+                        && !s.starts_with("//")
+                        && (s.is_empty() || s.to_ascii_lowercase().ends_with(".png"))
+                }),
+                _ => false,
+            };
+            anyhow::ensure!(valid, "{}", t("请检查小球设置的值；仅支持页面中的选项与 PNG 图标", "Check the ball settings; only the options on this page and PNG icons are supported"));
+            all.insert(key.clone(), value.clone());
+        }
+        Ok(serde_json::from_value(options)?)
+    })
 }
 
 fn services(app: &App) -> Value {
