@@ -5,6 +5,8 @@ use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
 use crate::ball::{Ball, Engine, Wish};
 use crate::config::{Ball as BallOptions, Config, TrayMode};
+#[path = "ball_status.rs"]
+mod status;
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
 use crate::overlay::{Press, StopButton};
@@ -97,6 +99,7 @@ pub struct App {
     heard: Mutex<Heard>,
     tray: AtomicIsize,
     appearance: Mutex<BallOptions>,
+    status: status::File,
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -173,7 +176,14 @@ impl App {
         self.ball.configure(options.clone(), self.folder.clone());
         *self.appearance.lock().unwrap() = options;
         self.refresh_tray();
+        self.report_status();
         settings_window::refresh();
+    }
+
+    fn report_status(&self) {
+        let enabled = self.appearance.lock().unwrap().status_file;
+        let running = self.running();
+        self.status.update(enabled, &self.face.lock().unwrap(), running);
     }
 
     /// Changing the appearance must not restart the model, the microphone or a running task.
@@ -216,6 +226,7 @@ impl App {
         if let Front::Face(new) = &f {
             let old = std::mem::replace(&mut *self.face.lock().unwrap(), new.clone());
             self.off.told(&old, new);
+            self.report_status();
             if old.open != new.open || active(&old) != active(new) {
                 self.refresh_tray();
             }
@@ -261,6 +272,7 @@ impl App {
         *self.heard.lock().unwrap() = heard;
         *self.work.lock().unwrap() = Some(tx);
         self.greet();
+        self.report_status();
         self.refresh_tray();
     }
 
@@ -280,6 +292,7 @@ impl App {
         *self.work.lock().unwrap() = None;
         *self.face.lock().unwrap() = Face::default();
         self.buttons.set_all(vec![]);
+        self.report_status();
         self.refresh_tray();
     }
 
@@ -555,6 +568,7 @@ pub fn start(guide: bool) -> Result<()> {
     let options = Config::load(&home.settings(), None, None).map(|cfg| cfg.ball).unwrap_or_default();
     let app = Arc::new(App {
         appearance: Mutex::new(options.clone()),
+        status: status::File::new(home.0.clone()),
         ball,
         buttons,
         folder: home.0,
@@ -595,6 +609,7 @@ pub fn start(guide: bool) -> Result<()> {
     app.quit();
     let _ = engine.join();
     app.ball.quit();
+    app.status.close();
     runtime.shutdown_timeout(Duration::from_secs(1));
     end
 }
@@ -637,13 +652,13 @@ mod tests {
 
     #[test]
     fn moving_and_saving_a_style_do_not_undo_each_other_or_restart_work() {
-        let base = "[model]\nquick = false\n[ball]\n";
+        let base = "[model]\nquick = false\n[ball]\nstatus_file = true\n";
         let change = |b| Ok(BallOptions { scale: 0.75, ..b });
         let drag = |b| Ok(BallOptions { display: "left".into(), offset_x: 42, ..b });
         let (_, a) = edited(base, change).unwrap();
         let (_, b) = edited(base, drag).unwrap();
         for (prefs, text) in [edited(&a, drag).unwrap(), edited(&b, change).unwrap()] {
-            assert!(prefs.offset_x == 42 && prefs.display == "left" && prefs.scale == 0.75);
+            assert!(prefs.status_file && prefs.offset_x == 42 && prefs.display == "left" && prefs.scale == 0.75);
             assert_eq!(appearance_only(base, &text), Some(prefs));
             assert!(appearance_only(base, &text.replace("quick = false", "quick = true")).is_none());
         }

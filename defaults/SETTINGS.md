@@ -64,6 +64,7 @@ These options apply to the desktop app. Drag the ball to move it between display
 - `scale` (1.0): extra scaling for the ball and strip, from 0.65 to 1.5. For example, 0.75 at 200% DPI is about the size of 150% DPI.
 - `style` (`"default"`): use `mono` for a simple monochrome idle icon. `icon` (`""`) overrides this with a local PNG, for example `icon = 'icons\idle.png'` relative to the settings file. Use a static PNG, 8–1024 pixels per side, at most 4 MiB. Unusable images fall back to the original.
 - `tray` (`"always"`): `active` hides the icon when idle; `never` keeps it hidden. Global shortcuts still work. Right-click the ball for Settings. Launch SayHand again to recover both the ball and Settings.
+- `status_file` (false): opt in to a read-only local snapshot in `sayhand-status.json` beside the settings file. Example: `{"version":1,"state":"working"}`. States: `idle`, `listening`, `working`, `confirming`, `paused`, `offline`, `stopped`. No task, question or transcript text is included. No commands are accepted. Disabling the option or quitting normally writes `stopped`. A crash may leave an old value.
 
 ### [memory]
 

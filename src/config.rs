@@ -157,6 +157,7 @@ pub struct Ball {
     pub style: BallStyle,
     pub icon: String,
     pub tray: TrayMode,
+    pub status_file: bool,
 }
 
 impl Default for Ball {
@@ -170,6 +171,7 @@ impl Default for Ball {
             style: BallStyle::Default,
             icon: String::new(),
             tray: TrayMode::Always,
+            status_file: false,
         }
     }
 }
@@ -1129,6 +1131,7 @@ mod tests {
             style: BallStyle::Mono,
             icon: r"icons\my #1.png".into(),
             tray: TrayMode::Active,
+            status_file: true,
         };
         let saved = settings.updated(base).unwrap();
         assert_eq!(read(&saved).unwrap().ball, settings);

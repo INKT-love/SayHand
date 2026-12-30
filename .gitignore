@@ -8,6 +8,8 @@
 # working files of a local installation
 /settings.toml
 /settings.ball-*.tmp
+/sayhand-status.json
+/.sayhand-status-*.tmp
 /prompts/
 /logs/
 /backup-*/

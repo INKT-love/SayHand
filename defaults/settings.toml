@@ -14,6 +14,7 @@ scale = 1.0                        # 0.65–1.5, on top of the display's DPI
 style = "default"                  # default | mono; idle only
 icon = ""                          # optional local PNG for the idle ball, relative to this file or an absolute drive path
 tray = "always"                    # always | active | never; run SayHand again to reopen settings
+status_file = false                # opt in to a read-only status snapshot in sayhand-status.json beside this file
 
 [memory]                           # both are kept on this PC only, in %USERPROFILE%\.sayhand
 keep_days = 7                      # delete what you did with it after this many days; it is looked up when you ask about it. 0: record nothing. Your custom instructions stay
